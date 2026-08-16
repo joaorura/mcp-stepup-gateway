@@ -111,7 +111,42 @@ class StepUpMiddleware(Middleware):
 
     async def _tratar_nivel_2(self, context, ctx, tool, args, confirm_token,
                               call_next) -> ToolResult:
-        """Preenchido na Task 16. Ate la, nivel 2 sempre exige confirmacao."""
+        """Nivel 2: um token de confirmacao por execucao, amarrado aos args.
+
+        O token e consumido ANTES de repassar -- consumir depois deixaria
+        uma janela em que duas chamadas concorrentes com o mesmo token
+        executariam as duas.
+
+        `args` aqui ja e o resultado de `extrair`, e e o MESMO objeto que
+        vai para `call_next`. Essa identidade e o controle inteiro: o
+        auth-service confere o digest do que recebe, entao verificar um
+        conjunto de argumentos e executar outro seria a propria falha que
+        o nivel 2 existe pra impedir.
+
+        Se o consumo falhar por qualquer motivo -- expirado, ja usado, tool
+        trocada, argumentos trocados -- a chamada nao acontece e um novo
+        challenge e emitido.
+        """
+        if confirm_token:
+            try:
+                ok = await self._cliente.consumir_confirmacao(
+                    confirm_token, tool, args)
+            except ErroAuthService:
+                return self._resultado({
+                    "status": "AUTH_SERVICE_UNAVAILABLE",
+                    "instructions": "Servico de autenticacao indisponivel. "
+                                    "Nao ha como confirmar esta operacao agora."})
+            if ok:
+                context.message.arguments = args
+                resultado = await call_next(context)
+                # Aprovacao humana autoriza a EXECUCAO; nao torna a SAIDA do
+                # upstream confiavel. Mesmo envelope do nivel 1.
+                return self._embrulhar(resultado)
+            # Token invalido nao e erro fatal: emite um novo challenge. Isso
+            # cobre tanto o caso benigno (token expirou) quanto o hostil
+            # (args trocados apos a confirmacao) -- e nos dois a operacao
+            # so acontece com uma nova aprovacao humana.
+
         try:
             d = await self._cliente.criar_challenge(
                 "confirm", tool=tool, args=args,

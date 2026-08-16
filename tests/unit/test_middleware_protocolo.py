@@ -36,8 +36,9 @@ CTX = lambda: {"oauth_subject": "sub", "mcp_session_id": None}
 
 
 class ClienteFake:
-    def __init__(self, valido=True, indisponivel=False):
+    def __init__(self, valido=True, indisponivel=False, consome=True):
         self.valido, self.indisponivel = valido, indisponivel
+        self.consome = consome
 
     async def verificar_sessao(self, handle, tool, oauth_subject, **kw):
         if self.indisponivel:
@@ -48,6 +49,9 @@ class ClienteFake:
     async def criar_challenge(self, kind, **kw):
         return {"challenge_id": "c1", "url": "https://a/unlock?c=c1",
                 "expires_in": 120}
+
+    async def consumir_confirmacao(self, token, tool, args):
+        return self.consome
 
 
 def _servidor(cliente=None) -> FastMCP:
@@ -115,6 +119,38 @@ async def test_confirmation_required_no_protocolo_real():
     corpo = json.loads(r.content[0].text)
     assert corpo["status"] == "CONFIRMATION_REQUIRED"
     assert corpo["tool"] == "vault_delete"
+
+
+async def test_l2_confirmado_executa_e_chega_embrulhado_no_protocolo_real():
+    """A execucao de nivel 2 percorre exatamente o caminho que quebrou na
+    Task 15: o resultado do upstream volta dentro do nosso envelope, e o
+    envelope precisa sobreviver a `to_mcp_result()` e a validacao de
+    structuredContent nas duas pontas."""
+    async with Client(_servidor()) as client:
+        r = await client.call_tool(
+            "vault_delete", {"id": "x", "_stepup_auth": "vh_bom",
+                             "_stepup_confirm": "ct_ok"},
+            raise_on_error=False)
+
+    assert r.is_error is False
+    corpo = json.loads(r.content[0].text)
+    assert corpo["untrusted_content"] is True
+    assert "apagado de verdade" in json.dumps(corpo["data"])
+
+
+async def test_l2_com_confirmacao_recusada_no_protocolo_real():
+    """Token recusado (expirado, ja usado ou de outra operacao): a tool NAO
+    roda e o modelo recebe um novo pedido de confirmacao legivel."""
+    async with Client(_servidor(ClienteFake(consome=False))) as client:
+        r = await client.call_tool(
+            "vault_delete", {"id": "x", "_stepup_auth": "vh_bom",
+                             "_stepup_confirm": "ct_de_outra_operacao"},
+            raise_on_error=False)
+
+    assert r.is_error is True
+    corpo = json.loads(r.content[0].text)
+    assert corpo["status"] == "CONFIRMATION_REQUIRED"
+    assert "apagado de verdade" not in r.content[0].text
 
 
 async def test_auth_service_indisponivel_no_protocolo_real():

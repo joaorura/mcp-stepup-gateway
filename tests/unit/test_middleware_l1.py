@@ -1,9 +1,22 @@
+import json
+
 import pytest
 from fastmcp.tools.base import Tool
 
 from src.stepup.client import ErroAuthService
 from src.stepup.middleware import StepUpMiddleware
 from src.stepup.policy import Policy
+
+
+def payload(r):
+    """Extrai o payload de controle de um ToolResult (content e sempre JSON).
+
+    on_call_tool devolve ToolResult, nao dict puro -- ver middleware.py
+    `_resultado`. O SDK MCP exige algo com `.to_mcp_result()`; um dict
+    faria a URL de unlock nunca chegar no modelo (AttributeError virando
+    erro generico).
+    """
+    return json.loads(r.content[0].text)
 
 
 class Ctx:
@@ -55,8 +68,10 @@ async def test_nivel_1_sem_handle_devolve_AUTH_REQUIRED():
     mw = StepUpMiddleware(POLICY, ClienteFake(), CTX)
     r, passou = await chamar(mw, "obsidian_search", {"query": "x"})
     assert passou is False
-    assert r["status"] == "AUTH_REQUIRED"
-    assert r["auth_url"]
+    assert r.is_error is True
+    p = payload(r)
+    assert p["status"] == "AUTH_REQUIRED"
+    assert p["auth_url"]
 
 
 async def test_nivel_1_com_handle_valido_passa():
@@ -71,7 +86,7 @@ async def test_nivel_1_com_handle_expirado_e_barrado():
     r, passou = await chamar(mw, "obsidian_search",
                              {"query": "x", "_stepup_auth": "vh_velho"})
     assert passou is False
-    assert r["status"] == "AUTH_REQUIRED"
+    assert payload(r)["status"] == "AUTH_REQUIRED"
 
 
 async def test_upstream_nunca_ve_os_campos_stepup():
@@ -93,7 +108,7 @@ async def test_tool_desconhecida_cai_em_nivel_2():
     r, passou = await chamar(mw, "tool_nova_do_upstream",
                              {"_stepup_auth": "vh_bom"})
     assert passou is False
-    assert r["status"] == "CONFIRMATION_REQUIRED"
+    assert payload(r)["status"] == "CONFIRMATION_REQUIRED"
 
 
 async def test_auth_service_fora_do_ar_NEGA():
@@ -102,14 +117,16 @@ async def test_auth_service_fora_do_ar_NEGA():
     r, passou = await chamar(mw, "obsidian_search",
                              {"query": "x", "_stepup_auth": "vh_bom"})
     assert passou is False
-    assert r["status"] == "AUTH_SERVICE_UNAVAILABLE"
+    assert payload(r)["status"] == "AUTH_SERVICE_UNAVAILABLE"
 
 
 async def test_resultado_l1_vem_embrulhado_como_nao_confiavel():
     mw = StepUpMiddleware(POLICY, ClienteFake(), CTX)
     r, _ = await chamar(mw, "obsidian_search",
                         {"query": "x", "_stepup_auth": "vh_bom"})
+    assert r.is_error is False
     assert "untrusted" in str(r).lower()
+    assert payload(r)["untrusted_content"] is True
 
 
 async def test_on_list_tools_injeta_stepup_auth_em_tool_nivel_1():

@@ -9,6 +9,7 @@ Fail closed em toda falha. Um autorizador indisponivel significa NEGADO.
 from typing import Callable
 
 from fastmcp.server.middleware import Middleware, MiddlewareContext
+from fastmcp.tools.base import ToolResult
 
 from src.stepup.client import ErroAuthService
 from src.stepup.policy import Policy
@@ -37,6 +38,13 @@ class StepUpMiddleware(Middleware):
         alteraria a tool para qualquer outro chamador que segure a mesma
         referencia. Por isso model_copy: devolvemos uma tool nova, o
         registry original fica intacto.
+
+        Tambem zera `output_schema` pra tool protegida: em nivel > 0 a
+        resposta pode ser um desvio de autorizacao ou o resultado real
+        embrulhado em envelope de untrusted-data -- nunca o formato que a
+        tool original declarou. Com o outputSchema original ainda
+        anunciado, tanto o servidor (mcp.server.lowlevel) quanto o cliente
+        MCP validam nosso envelope contra ele e rejeitam toda resposta.
         """
         tools = await call_next(context)
         resultado = []
@@ -44,8 +52,9 @@ class StepUpMiddleware(Middleware):
             nivel = self._policy.nivel(tool.name)
             schema = getattr(tool, "parameters", None)
             if nivel > 0 and schema:
-                tool = tool.model_copy(
-                    update={"parameters": injetar(schema, nivel)})
+                tool = tool.model_copy(update={
+                    "parameters": injetar(schema, nivel),
+                    "output_schema": None})
             resultado.append(tool)
         return resultado
 
@@ -67,9 +76,10 @@ class StepUpMiddleware(Middleware):
                 handle, tool, ctx.get("oauth_subject"),
                 mcp_session_id=ctx.get("mcp_session_id"))
         except ErroAuthService:
-            return {"status": "AUTH_SERVICE_UNAVAILABLE",
-                    "instructions": "Servico de autenticacao indisponivel. "
-                                    "Nao ha como autorizar esta operacao agora."}
+            return self._resultado({
+                "status": "AUTH_SERVICE_UNAVAILABLE",
+                "instructions": "Servico de autenticacao indisponivel. "
+                                "Nao ha como autorizar esta operacao agora."})
 
         if not v.get("valid"):
             return await self._pedir_unlock(ctx, v.get("reason", "invalid"))
@@ -82,24 +92,25 @@ class StepUpMiddleware(Middleware):
         resultado = await call_next(context)
         return self._embrulhar(resultado)
 
-    async def _pedir_unlock(self, ctx: dict, motivo: str) -> dict:
+    async def _pedir_unlock(self, ctx: dict, motivo: str) -> ToolResult:
         try:
             d = await self._cliente.criar_challenge(
                 "unlock", mcp_session_id=ctx.get("mcp_session_id"),
                 oauth_subject=ctx.get("oauth_subject"))
         except ErroAuthService:
-            return {"status": "AUTH_SERVICE_UNAVAILABLE"}
-        return {"status": "AUTH_REQUIRED", "reason": motivo,
-                "challenge_id": d["challenge_id"], "auth_url": d["url"],
-                "expires_in": d["expires_in"],
-                "next_step": f"{self._policy.prefix}_auth_check",
-                "instructions": (
-                    "Mostre esta URL ao usuario e peca que ele aprove com a "
-                    "passkey. NUNCA peca senha ou codigo no chat. Depois "
-                    "chame auth_check com este challenge_id.")}
+            return self._resultado({"status": "AUTH_SERVICE_UNAVAILABLE"})
+        return self._resultado({
+            "status": "AUTH_REQUIRED", "reason": motivo,
+            "challenge_id": d["challenge_id"], "auth_url": d["url"],
+            "expires_in": d["expires_in"],
+            "next_step": f"{self._policy.prefix}_auth_check",
+            "instructions": (
+                "Mostre esta URL ao usuario e peca que ele aprove com a "
+                "passkey. NUNCA peca senha ou codigo no chat. Depois "
+                "chame auth_check com este challenge_id.")})
 
     async def _tratar_nivel_2(self, context, ctx, tool, args, confirm_token,
-                              call_next):
+                              call_next) -> ToolResult:
         """Preenchido na Task 16. Ate la, nivel 2 sempre exige confirmacao."""
         try:
             d = await self._cliente.criar_challenge(
@@ -107,20 +118,48 @@ class StepUpMiddleware(Middleware):
                 mcp_session_id=ctx.get("mcp_session_id"),
                 oauth_subject=ctx.get("oauth_subject"))
         except ErroAuthService:
-            return {"status": "AUTH_SERVICE_UNAVAILABLE"}
-        return {"status": "CONFIRMATION_REQUIRED", "tool": tool,
-                "args_preview": args, "challenge_id": d["challenge_id"],
-                "auth_url": d["url"], "expires_in": d["expires_in"],
-                "next_step": f"{self._policy.prefix}_auth_check",
-                "instructions": (
-                    "Esta operacao exige aprovacao humana explicita. Mostre a "
-                    "URL ao usuario; a tela vai exibir exatamente a operacao e "
-                    "os argumentos. Depois de aprovada, chame auth_check e "
-                    "repita esta MESMA chamada incluindo _stepup_confirm.")}
+            return self._resultado({"status": "AUTH_SERVICE_UNAVAILABLE"})
+        return self._resultado({
+            "status": "CONFIRMATION_REQUIRED", "tool": tool,
+            "args_preview": args, "challenge_id": d["challenge_id"],
+            "auth_url": d["url"], "expires_in": d["expires_in"],
+            "next_step": f"{self._policy.prefix}_auth_check",
+            "instructions": (
+                "Esta operacao exige aprovacao humana explicita. Mostre a "
+                "URL ao usuario; a tela vai exibir exatamente a operacao e "
+                "os argumentos. Depois de aprovada, chame auth_check e "
+                "repita esta MESMA chamada incluindo _stepup_confirm.")})
 
-    def _embrulhar(self, resultado):
-        """Marca o conteudo do upstream como dado, nao instrucao."""
-        return {"untrusted_content": True,
-                "note": AVISO_NAO_CONFIAVEL,
-                "data": resultado,
-                "end": FIM_NAO_CONFIAVEL}
+    def _embrulhar(self, resultado) -> ToolResult:
+        """Marca o conteudo do upstream como dado, nao instrucao.
+
+        is_error=False: a chamada teve sucesso, so o formato do envelope
+        muda -- ver `on_list_tools` sobre por que o outputSchema da tool
+        original precisa estar zerado pra isso nao colidir na validacao.
+        """
+        return self._resultado({"untrusted_content": True,
+                                "note": AVISO_NAO_CONFIAVEL,
+                                "data": resultado,
+                                "end": FIM_NAO_CONFIAVEL}, is_error=False)
+
+    def _resultado(self, payload: dict, *, is_error: bool = True) -> ToolResult:
+        """Embrulha um payload de controle num ToolResult de verdade.
+
+        O handler MCP (`_call_tool_mcp`) chama `.to_mcp_result()` em cima do
+        que a cadeia de middleware devolve. Um dict puro nao tem esse metodo:
+        vira AttributeError, o SDK converte em erro generico, e a URL de
+        unlock nunca chega no modelo.
+
+        So `content` (texto JSON) -- sem `structured_content`. Mesmo com o
+        outputSchema da tool zerado em `on_list_tools`, nao ha um schema de
+        saida proprio pra esse envelope (status/challenge_id/instructions,
+        ou o embrulho de untrusted-data); texto simples e o formato que nao
+        exige um contrato fixo.
+
+        is_error=True nos desvios de autorizacao: a chamada nao completou
+        como pedido, e isError e como o protocolo MCP sinaliza "isto nao
+        deu certo, aqui esta o que fazer" pro modelo -- que ainda le o
+        texto, so muda o rotulo de sucesso. O resultado embrulhado de
+        nivel 1 bem-sucedido passa is_error=False.
+        """
+        return ToolResult(content=payload, is_error=is_error)

@@ -1,0 +1,36 @@
+# Imagem do auth-service: FastAPI + SQLite + WebAuthn, telas HTML servidas
+# de web/. E o UNICO processo que abre o banco (credenciais, challenges,
+# sessoes, confirmacoes, audit) -- ver docstring de src/authsvc/store.py.
+
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    UV_LINK_MODE=copy
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir uv
+
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+COPY src/ ./src/
+COPY web/ ./web/
+
+ENV PATH="/app/.venv/bin:${PATH}"
+
+# Usuario nao-root com HOME proprio: o processo escreve o SQLite em /data
+# (volume dedicado, ver docker-compose.yml), nao no $HOME deste usuario.
+RUN useradd --create-home --uid 10002 authsvc \
+    && mkdir -p /data \
+    && chown -R authsvc:authsvc /app /data
+USER authsvc
+
+EXPOSE 9000
+
+ENV AUTH_HOST=0.0.0.0 \
+    AUTH_PORT=9000 \
+    AUTH_DB=/data/auth.db
+
+CMD ["python", "-m", "src.authsvc_main"]

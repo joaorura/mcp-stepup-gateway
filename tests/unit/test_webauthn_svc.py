@@ -120,3 +120,21 @@ def test_registro_exige_user_verification_na_biblioteca(conn, now, monkeypatch):
                                  "type": "public-key", "response": {}},
                                 "chave-1", now) == "AAAA"
     assert capturado["require_user_verification"] is True
+
+
+def test_registro_repetido_vira_ErroWebAuthn(conn, now, monkeypatch):
+    """PK colidindo nao pode vazar sqlite3.IntegrityError cru: o contrato do
+    modulo e que toda falha sai como ErroWebAuthn."""
+    class FakeRegistro:
+        credential_id = b"\x00\x00\x00"
+        credential_public_key = b"\x01"
+        sign_count = 0
+        aaguid = "00000000-0000-0000-0000-000000000000"
+
+    monkeypatch.setattr(w.wa, "verify_registration_response",
+                        lambda **k: FakeRegistro())
+    resposta = {"id": "AAAA", "rawId": "x",
+                "type": "public-key", "response": {}}
+    w.verificar_registro(conn, CFG, b"c" * 32, resposta, "chave-1", now)
+    with pytest.raises(w.ErroWebAuthn, match="ja registrada"):
+        w.verificar_registro(conn, CFG, b"c" * 32, resposta, "chave-1", now)

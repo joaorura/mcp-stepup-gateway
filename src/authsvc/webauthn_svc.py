@@ -11,6 +11,7 @@ A funcao _verificar_com_lib e isolada para permitir substitui-la em teste
 sem precisar forjar asserçoes criptograficamente validas.
 """
 import json
+import sqlite3
 from dataclasses import dataclass
 
 import webauthn as wa
@@ -69,6 +70,14 @@ def opcoes_asserção(cfg: Config, challenge: bytes, cred_ids: list[str]) -> dic
 
 def verificar_registro(conn, cfg: Config, challenge: bytes, resposta: dict,
                        nome: str, agora: int) -> str:
+    """Verifica a attestation e grava a credencial.
+
+    ATENCAO: esta funcao NAO decide QUEM pode registrar uma passkey -- ela
+    aceita qualquer chamador que apresente challenge valido + attestation com
+    user verification. O gating de enrollment (so o dono, so com sessao
+    privilegiada) e responsabilidade da camada de rotas; nao ligue isto a um
+    endpoint publico de auto-registro.
+    """
     try:
         v = wa.verify_registration_response(
             credential=resposta, expected_challenge=challenge,
@@ -80,12 +89,17 @@ def verificar_registro(conn, cfg: Config, challenge: bytes, resposta: dict,
         raise ErroWebAuthn(f"registro invalido: {type(e).__name__}") from e
 
     cred_id = bytes_to_base64url(v.credential_id)
-    conn.execute(
-        "INSERT INTO credentials (credential_id, public_key, sign_count,"
-        " aaguid, name, created_at) VALUES (?,?,?,?,?,?)",
-        (cred_id, v.credential_public_key, v.sign_count,
-         str(getattr(v, "aaguid", "")), nome, agora),
-    )
+    try:
+        conn.execute(
+            "INSERT INTO credentials (credential_id, public_key, sign_count,"
+            " aaguid, name, created_at) VALUES (?,?,?,?,?,?)",
+            (cred_id, v.credential_public_key, v.sign_count,
+             str(getattr(v, "aaguid", "")), nome, agora),
+        )
+    except sqlite3.IntegrityError as e:
+        # exclude_credentials e so dica ao cliente; um cliente hostil chega aqui.
+        # Todo o resto do modulo falha com ErroWebAuthn -- manter o contrato.
+        raise ErroWebAuthn("credencial ja registrada") from e
     return cred_id
 
 
@@ -121,6 +135,13 @@ def verificar_asserção(conn, cfg: Config, challenge: bytes, resposta: dict,
     novo = v.new_sign_count
     # 0 -> 0 e legitimo: passkeys de plataforma frequentemente nao contam.
     # Qualquer REGRESSAO, porem, indica clone do autenticador.
+    #
+    # Esta checagem e REDUNDANTE de proposito: quem impoe a regra estrita do
+    # spec (contador nao-zero TEM de crescer, entao 10->10 tambem e rejeitado)
+    # e a propria lib dentro de _verificar_com_lib -- ver
+    # webauthn/authentication/verify_authentication_response.py:158-166.
+    # Mantida como rede de seguranca caso aquele seam seja trocado no futuro;
+    # nao a remova achando que a lib deixou de checar.
     if novo < anterior:
         raise ErroWebAuthn("sign_count regrediu (possivel clone)")
 

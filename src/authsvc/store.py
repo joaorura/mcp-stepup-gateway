@@ -94,4 +94,17 @@ def abrir(caminho: str) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=3000")
     for ddl in MIGRACOES:
         conn.execute(ddl)
+    # CREATE TABLE IF NOT EXISTS e um no-op num banco que ja tem a tabela --
+    # nao adiciona coluna nova a um schema existente. Qualquer banco criado
+    # antes da coluna args_json existir (testes ou deploy real das Tasks
+    # 5-12) precisa do ALTER explicito abaixo, ou o primeiro challenges.criar
+    # com args_json falha com "no column named args_json".
+    _adiciona_coluna_se_faltando(conn, "challenges", "args_json", "TEXT")
     return conn
+
+
+def _adiciona_coluna_se_faltando(conn: sqlite3.Connection, tabela: str,
+                                 coluna: str, tipo: str) -> None:
+    existentes = {r[1] for r in conn.execute(f"PRAGMA table_info({tabela})")}
+    if coluna not in existentes:
+        conn.execute(f"ALTER TABLE {tabela} ADD COLUMN {coluna} {tipo}")

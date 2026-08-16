@@ -1,6 +1,13 @@
 prefix: vault
 default_level: 2          # tool desconhecida cai no nível mais restritivo
 rules:
+  # Tools de auth injetadas pelo proprio middleware (src/stepup/tools.py)
+  # tem que ficar em nivel 0 -- senao ninguem consegue obter o handle,
+  # porque a tool que da o handle passaria a exigir o handle (deadlock de
+  # bootstrap, achado na revisao da Task 15).
+  - { match: "vault_auth_unlock", level: 0 }
+  - { match: "vault_auth_check",  level: 0 }
+  - { match: "vault_auth_status", level: 0 }
   - { match: "vault_status",   level: 0 }
   - { match: "*_search",       level: 1 }
   - { match: "*_list*",        level: 1 }

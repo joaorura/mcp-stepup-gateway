@@ -1,4 +1,7 @@
+import threading
+
 import pytest
+
 from src.authsvc import confirmations as cf, store
 
 D1 = b"\x01" * 32
@@ -63,3 +66,45 @@ def test_digest_errado_nao_queima_o_token(conn, now):
     t = cf.emitir(conn, "read_secret", D1, now)
     assert cf.consumir(conn, t, "read_secret", D2, now) is False
     assert cf.consumir(conn, t, "read_secret", D1, now) is True
+
+
+def test_consumo_concorrente_so_um_vence(tmp_path, now):
+    """A garantia central do modulo: UMA execucao por token, sob corrida real.
+
+    Os testes acima sao todos sequenciais e continuariam passando se o
+    `AND consumed_at IS NULL` sumisse do WHERE do UPDATE -- a dupla execucao
+    so aparece quando varias tentativas leem a linha antes de qualquer uma
+    gravar. E exatamente essa janela que este teste abre de proposito.
+
+    Cada thread abre a SUA conexao (sqlite3 nao compartilha conexao entre
+    threads) e a barreira segura todas ate a ultima chegar, para que a
+    largada seja de fato simultanea.
+    """
+    caminho = str(tmp_path / "corrida.db")
+    principal = store.abrir(caminho)
+    token = cf.emitir(principal, "read_secret", D1, now)
+
+    largada = threading.Barrier(12)
+    resultados: list[object] = []
+    trava = threading.Lock()
+
+    def tentar():
+        c = store.abrir(caminho)
+        largada.wait()
+        try:
+            r = cf.consumir(c, token, "read_secret", D1, now)
+        except Exception as e:  # noqa: BLE001 -- contencao nao pode virar erro
+            r = e
+        with trava:
+            resultados.append(r)
+        c.close()
+
+    fios = [threading.Thread(target=tentar) for _ in range(12)]
+    for f in fios:
+        f.start()
+    for f in fios:
+        f.join()
+
+    assert [r for r in resultados if not isinstance(r, bool)] == []
+    assert resultados.count(True) == 1
+    assert resultados.count(False) == 11

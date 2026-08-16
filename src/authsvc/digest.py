@@ -33,10 +33,23 @@ def canonicalizar(args: dict) -> bytes:
 def calcular(chave: bytes, tool: str, args: dict) -> bytes:
     """HMAC-SHA256 sobre tool e argumentos canonicos.
 
-    O \\x00 entre tool e args e um separador que nenhum dos dois pode conter
-    (o nome da tool e identificador; o JSON escapa nulos), o que impede
-    confusao de fronteira entre os dois campos.
+    Sobre o separador \\x00 -- a garantia real e mais estreita do que parece,
+    e mexer nela quebra a injetividade sem quebrar teste nenhum:
+
+    NAO e verdade que "nenhum dos dois lados contem \\x00". O nome da tool vem
+    do campo `name` do tools/call, e um atacante pode mandar "a\\x00b", que
+    vira um 0x00 cru na mensagem. Quem garante a injetividade e so a metade
+    dos ARGS: o JSON canonico provadamente nunca emite 0x00 cru (json escapa
+    caracteres de controle como \\u0000 mesmo com ensure_ascii=False). Logo a
+    mensagem se decompoe unicamente cortando no ULTIMO 0x00 -- prefixo e a
+    tool, sufixo e o JSON -- e isso vale mesmo com NUL no nome da tool.
+
+    Portanto: nao troque este separador nem corte no PRIMEIRO 0x00.
     """
+    # Chave curta tornaria o HMAC pre-computavel por forca bruta, anulando a
+    # unica razao de usar HMAC em vez de hash puro.
+    if len(chave) < 32:
+        raise ValueError("chave HMAC precisa de pelo menos 32 bytes (256 bits)")
     mensagem = tool.encode("utf-8") + b"\x00" + canonicalizar(args)
     return hmac.new(chave, mensagem, hashlib.sha256).digest()
 

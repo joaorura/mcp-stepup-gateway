@@ -1,3 +1,5 @@
+import pytest
+
 from src.authsvc import digest
 
 CHAVE = b"k" * 32
@@ -60,6 +62,40 @@ def test_confere_e_falso_para_diferentes():
 
 
 def test_confusao_de_separador():
-    """Sem separador nao-ambiguo, calcular('ab', {}) e calcular('a', {'b':...})
-    poderiam colidir. Este teste trava o formato."""
+    """Caso classico de confusao de fronteira entre tool e args.
+
+    ATENCAO: este teste sozinho NAO trava o separador -- ele passa mesmo com
+    separador vazio, porque b'ab{}' ja difere de b'a{"b":{}}' por si so. Quem
+    de fato exercita a injetividade sao os dois testes seguintes.
+    """
     assert digest.calcular(CHAVE, "ab", {}) != digest.calcular(CHAVE, "a", {"b": {}})
+
+
+def test_nul_no_argumento_nao_quebra_a_fronteira():
+    """Injetividade depende de canonicalizar() nunca emitir 0x00 cru."""
+    assert b"\x00" not in digest.canonicalizar({"a\x00b": "c\x00d"})
+
+
+def test_nome_de_tool_com_nul_nao_engole_a_fronteira():
+    """Corte no ULTIMO 0x00: vale mesmo com tool hostil."""
+    assert digest.calcular(CHAVE, "a\x00{}", {}) != digest.calcular(CHAVE, "a", {})
+
+
+def test_vetor_conhecido_trava_o_formato_na_wire():
+    """O digest e persistido em SQLite e comparado entre processos: mudar
+    separators/sort_keys/ensure_ascii invalidaria tudo que ja esta gravado."""
+    assert digest.canonicalizar({"b": 1, "a": [2, {"d": 3, "c": 4}]}) == \
+           b'{"a":[2,{"c":4,"d":3}],"b":1}'
+    # Caso nao-ascii: sem ele, trocar ensure_ascii=False por True passaria
+    # despercebido e invalidaria todo digest com acento ja gravado.
+    assert digest.canonicalizar({"n": "acao-ção"}) == \
+           b'{"n":"acao-\xc3\xa7\xc3\xa3o"}'
+    assert digest.calcular(CHAVE, "t", {"a": 1}).hex() == \
+           "da7f65b23272d54eadb9940e9c8017ed005f7be47bd76cebd5ae775cf7b2e545"
+
+
+def test_chave_curta_e_recusada():
+    """HMAC so protege contra pre-computacao se a chave tiver entropia."""
+    with pytest.raises(ValueError):
+        digest.calcular(b"ab", "t", {"a": 1})
+    assert len(digest.calcular(b"k" * 32, "t", {"a": 1})) == 32

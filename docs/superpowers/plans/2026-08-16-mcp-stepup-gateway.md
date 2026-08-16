@@ -108,6 +108,16 @@ flowchart LR
 
 **Regra dura de paralelização:** T15 e T16 tocam `middleware.py` e **nunca** rodam em paralelo. Duas tasks jamais editam o mesmo arquivo na mesma onda.
 
+**Risco avaliado: paralelismo real exige um worktree git por task, não implementadores concorrentes no mesmo diretório.** Não basta as tasks de uma onda não compartilharem arquivo — dois processos rodando `git commit`/`git add` ao mesmo tempo no mesmo worktree disputam `.git/index.lock` e podem corromper o estado do índice, mesmo sem tocar os mesmos arquivos de conteúdo. Por isso, paralelizar uma onda exige este mecanismo:
+
+1. Para cada task da onda, criar um worktree próprio com `git worktree add .worktrees/task-N -b task-N` a partir da ponta atual do branch de trabalho.
+2. Despachar um implementador por worktree, cada um trabalhando e commitando isolado no seu próprio branch `task-N`.
+3. Revisar cada task (spec + qualidade) contra o diff do seu branch — as revisões podem rodar em paralelo entre si, por serem somente leitura.
+4. Só depois que TODAS as tasks da onda estiverem aprovadas (ou com achados corrigidos), fazer merge de cada branch `task-N` de volta ao branch de trabalho, **sequencialmente, um de cada vez, na ordem numérica das tasks** (`git merge --ff-only` quando possível; se não for fast-forward, merge normal — não deve haver conflito de conteúdo, já que a onda garante ausência de arquivo compartilhado).
+5. Remover os worktrees e branches `task-N` após o merge.
+
+Isso troca paralelismo de escrita (arriscado) por paralelismo de trabalho com integração sequencial (seguro): o tempo de parede da onda cai para o tempo da task mais lenta, mas o `.git` do branch de trabalho nunca recebe duas escritas concorrentes.
+
 ---
 
 ## Agentes e modelos

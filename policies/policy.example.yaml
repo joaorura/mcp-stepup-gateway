@@ -1,0 +1,14 @@
+prefix: vault
+default_level: 2          # tool desconhecida cai no nível mais restritivo
+rules:
+  - { match: "vault_status",   level: 0 }
+  - { match: "*_search",       level: 1 }
+  - { match: "*_list*",        level: 1 }
+  - { match: "*_read_note",    level: 1 }
+  - { match: "*_read_secret",  level: 2 }
+  - { match: "*_get_api_key",  level: 2 }
+  - { match: "*_export",       level: 2 }
+  - { match: "*_write*",       level: 2 }
+  - { match: "*_delete*",      level: 2 }
+rate_limits:
+  level_1: { calls: 60, window_s: 300 }

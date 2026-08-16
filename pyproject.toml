@@ -1,0 +1,22 @@
+[project]
+name = "mcp-stepup-gateway"
+version = "0.1.0"
+description = "Middleware MCP com autenticacao em nivel de uso (passkey + confirmacao transacional)"
+requires-python = ">=3.12"
+dependencies = [
+    "fastmcp>=3.4",
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "webauthn>=2.2",
+    "httpx>=0.27",
+    "pyyaml>=6.0",
+    "python-dotenv>=1.0",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.24", "respx>=0.21"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"

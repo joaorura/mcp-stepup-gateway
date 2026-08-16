@@ -13,18 +13,25 @@ TTL = {"unlock": 120, "confirm": 90}
 
 def criar(conn: sqlite3.Connection, kind: str, agora: int, *,
           tool: str | None = None, args_digest: bytes | None = None,
-          mcp_session_id: str | None = None,
+          args_json: str | None = None, mcp_session_id: str | None = None,
           oauth_subject: str | None = None) -> tuple[str, bytes]:
-    """Cria um challenge e devolve (challenge_id, webauthn_challenge)."""
+    """Cria um challenge e devolve (challenge_id, webauthn_challenge).
+
+    args_json guarda o MESMO JSON canonico que virou args_digest -- e o que
+    a tela de /confirm renderiza para o humano decidir. Ficar em coluna
+    propria (em vez de recalcular a partir do digest, que e irreversivel)
+    e o que permite a tela mostrar os argumentos sem confiar em nada vindo
+    do cliente.
+    """
     if kind not in TTL:
         raise ValueError(f"kind invalido: {kind!r}")
     challenge_id = secrets.token_urlsafe(24)      # ~192 bits
     webauthn_challenge = secrets.token_bytes(32)  # 256 bits, exigido pela spec
     conn.execute(
         "INSERT INTO challenges (challenge_id, kind, webauthn_challenge,"
-        " tool_name, args_digest, mcp_session_id, oauth_subject,"
-        " created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?)",
-        (challenge_id, kind, webauthn_challenge, tool, args_digest,
+        " tool_name, args_digest, args_json, mcp_session_id, oauth_subject,"
+        " created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (challenge_id, kind, webauthn_challenge, tool, args_digest, args_json,
          mcp_session_id, oauth_subject, agora, agora + TTL[kind]),
     )
     return challenge_id, webauthn_challenge

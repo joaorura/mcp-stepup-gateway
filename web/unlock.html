@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <title>Destravar o Vault</title>
+  <link rel="stylesheet" href="/static/base.css">
+</head>
+<body>
+  <main>
+    <h1>Destravar o Vault</h1>
+    <p>Aprove com a sua passkey. Isso libera <strong>leitura</strong> por 15 minutos.</p>
+    <p class="aviso">Operacoes sensiveis (escrita, segredos, exportacao) vao pedir
+       uma aprovacao separada, mostrando exatamente o que sera feito.</p>
+    <button id="ir">Aprovar com passkey</button>
+    <p id="status" role="status"></p>
+  </main>
+  <script src="/static/webauthn.js"></script>
+  <script src="/static/unlock.js"
+          data-challenge="{{challenge_id}}" data-csrf="{{csrf}}"></script>
+</body>
+</html>

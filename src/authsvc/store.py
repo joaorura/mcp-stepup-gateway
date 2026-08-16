@@ -25,6 +25,7 @@ MIGRACOES: list[str] = [
         webauthn_challenge BLOB NOT NULL,
         tool_name          TEXT,
         args_digest        BLOB,
+        args_json          TEXT,
         mcp_session_id     TEXT,
         oauth_subject      TEXT,
         created_at         INTEGER NOT NULL,

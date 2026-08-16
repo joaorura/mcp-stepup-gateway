@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <title>Registrar passkey</title>
+  <link rel="stylesheet" href="/static/base.css">
+</head>
+<body>
+  <main>
+    <h1>Registrar uma passkey</h1>
+    <p>Isto cadastra uma nova chave de seguranca para o dono do Vault.
+       So funciona com o token de bootstrap impresso no console do
+       auth-service, e so nos primeiros 10 minutos depois do start.</p>
+    <label for="nome">Nome desta chave (para voce reconhecer depois)</label>
+    <input id="nome" type="text" value="passkey" maxlength="64">
+    <button id="ir">Criar passkey</button>
+    <p id="status" role="status"></p>
+  </main>
+  <script src="/static/webauthn.js"></script>
+  <script src="/static/register.js"
+          data-token="{{token}}" data-csrf="{{csrf}}"></script>
+</body>
+</html>

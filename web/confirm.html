@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <title>Autorizar operacao</title>
+  <link rel="stylesheet" href="/static/base.css">
+</head>
+<body>
+  <main>
+    <h1>Autorizar operacao</h1>
+    <section class="operacao">
+      <h2>Autorizar esta operacao?</h2>
+      <p>Ferramenta: <code>{{tool}}</code></p>
+      <pre>{{args}}</pre>
+    </section>
+    <p class="aviso">Este texto vem do auth-service, nunca da conversa com a
+       LLM. Se algo aqui nao bater com o que voce pediu, recuse.</p>
+    <button id="ir">Aprovar com passkey</button>
+    <p id="status" role="status"></p>
+  </main>
+  <script src="/static/webauthn.js"></script>
+  <script src="/static/confirm.js"
+          data-challenge="{{challenge_id}}" data-csrf="{{csrf}}"></script>
+</body>
+</html>

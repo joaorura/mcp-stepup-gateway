@@ -1,4 +1,5 @@
 import re
+import time as _time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -20,6 +21,11 @@ def cli(tmp_path):
 
 
 H = {"X-Gateway-Key": CHAVE}
+# Sec-Fetch-Site: navegadores mandam isto automaticamente em toda chamada
+# fetch()/XHR same-origin; nos testes precisa ser simulado na mao para os
+# caminhos que esperam passar pelas checagens de seguranca e chegar na
+# logica de verdade da rota.
+SFS = {"Sec-Fetch-Site": "same-origin"}
 
 
 def _csrf_de(corpo: str) -> str:
@@ -97,6 +103,12 @@ def _cria_challenge_unlock(cli) -> str:
                     headers=H).json()["challenge_id"]
 
 
+def _cria_challenge_confirm(cli, tool="t", args=None) -> str:
+    return cli.post("/internal/challenges",
+                    json={"kind": "confirm", "tool": tool, "args": args or {}},
+                    headers=H).json()["challenge_id"]
+
+
 def test_unlock_options_sem_passkey_registrada_e_409(cli):
     cid = _cria_challenge_unlock(cli)
     assert cli.get(f"/unlock/options?c={cid}").status_code == 409
@@ -125,7 +137,27 @@ def test_unlock_verify_com_csrf_errado_e_403(cli):
     cid = _cria_challenge_unlock(cli)
     cli.get(f"/unlock?c={cid}")  # emite o csrf real
     r = cli.post("/unlock/verify",
-                 json={"challenge_id": cid, "assertion": {}, "csrf": "errado"})
+                 json={"challenge_id": cid, "assertion": {}, "csrf": "errado"},
+                 headers=SFS)
+    assert r.status_code == 403
+
+
+def test_unlock_verify_sem_sec_fetch_site_e_403(cli):
+    """Requisicao sem o header que so um navegador de verdade manda -- mesmo
+    com Origin e csrf corretos, tem de cair."""
+    cid = _cria_challenge_unlock(cli)
+    csrf = _csrf_de(cli.get(f"/unlock?c={cid}").text)
+    r = cli.post("/unlock/verify",
+                 json={"challenge_id": cid, "assertion": {}, "csrf": csrf})
+    assert r.status_code == 403
+
+
+def test_unlock_verify_com_sec_fetch_site_cross_site_e_403(cli):
+    cid = _cria_challenge_unlock(cli)
+    csrf = _csrf_de(cli.get(f"/unlock?c={cid}").text)
+    r = cli.post("/unlock/verify",
+                 json={"challenge_id": cid, "assertion": {}, "csrf": csrf},
+                 headers={"Sec-Fetch-Site": "cross-site"})
     assert r.status_code == 403
 
 
@@ -136,11 +168,12 @@ def test_unlock_verify_completo_cria_sessao_e_entrega_handle_ao_gateway(cli, mon
 
     r = cli.post("/unlock/verify",
                  json={"challenge_id": cid, "assertion": {"id": "cred-1"},
-                       "csrf": csrf})
+                       "csrf": csrf}, headers=SFS)
     assert r.status_code == 200
     assert r.json() == {"ok": True}
-    # o corpo da resposta NUNCA devolve o handle em claro
+    # o corpo da resposta NUNCA devolve o handle em claro, e nao ha cookie
     assert "vh_" not in r.text
+    assert "vault_handle" not in r.headers.get("set-cookie", "")
 
     # o gateway retira o handle pelo canal interno, protegido por gateway key
     resultado = cli.get(f"/internal/challenges/{cid}/result", headers=H).json()
@@ -150,7 +183,7 @@ def test_unlock_verify_completo_cria_sessao_e_entrega_handle_ao_gateway(cli, mon
     # segunda tentativa de verify com o mesmo challenge falha -- single use
     r2 = cli.post("/unlock/verify",
                   json={"challenge_id": cid, "assertion": {"id": "cred-1"},
-                        "csrf": csrf})
+                        "csrf": csrf}, headers=SFS)
     assert r2.status_code in (403, 404)
 
 
@@ -162,11 +195,82 @@ def test_unlock_verify_com_webauthn_invalido_nao_cria_sessao(cli, monkeypatch):
     csrf = _csrf_de(cli.get(f"/unlock?c={cid}").text)
 
     r = cli.post("/unlock/verify",
-                 json={"challenge_id": cid, "assertion": {}, "csrf": csrf})
+                 json={"challenge_id": cid, "assertion": {}, "csrf": csrf},
+                 headers=SFS)
     assert r.status_code == 403
 
     conn = cli.app.state.conn
     assert conn.execute("SELECT COUNT(*) AS n FROM sessions").fetchone()["n"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Finding C1 (review da Task 13): nenhuma rota validava `kind`, entao um
+# challenge de unlock e um de confirm eram intercambiaveis -- ver
+# task-13-report.md para os dois cenarios que o review provou por execucao.
+# ---------------------------------------------------------------------------
+
+def test_unlock_pagina_rejeita_challenge_de_confirm(cli):
+    cid = _cria_challenge_confirm(cli)
+    assert cli.get(f"/unlock?c={cid}").status_code == 404
+
+
+def test_confirm_pagina_rejeita_challenge_de_unlock(cli):
+    cid = _cria_challenge_unlock(cli)
+    assert cli.get(f"/confirm?c={cid}").status_code == 404
+
+
+def test_unlock_options_rejeita_challenge_de_confirm(cli):
+    _registra_credencial(cli)
+    cid = _cria_challenge_confirm(cli)
+    assert cli.get(f"/unlock/options?c={cid}").status_code == 404
+
+
+def test_confirm_options_rejeita_challenge_de_unlock(cli):
+    _registra_credencial(cli)
+    cid = _cria_challenge_unlock(cli)
+    assert cli.get(f"/confirm/options?c={cid}").status_code == 404
+
+
+def test_unlock_verify_rejeita_challenge_de_confirm(cli, monkeypatch):
+    """Sem a checagem de kind, aprovar isto mintava uma sessao L1 de leitura
+    a partir de um challenge que deveria ter exigido L2 (confirm)."""
+    monkeypatch.setattr(wsvc, "verificar_asserção", lambda *a, **k: "cred-1")
+    cid = _cria_challenge_confirm(cli, tool="delete_everything")
+    # /confirm seeda o csrf sob o mesmo challenge_id -- usa a rota certa para
+    # nao confundir "csrf ausente" com o bug que este teste cobre.
+    csrf = _csrf_de(cli.get(f"/confirm?c={cid}").text)
+
+    r = cli.post("/unlock/verify",
+                 json={"challenge_id": cid, "assertion": {"id": "cred-1"},
+                       "csrf": csrf}, headers=SFS)
+    assert r.status_code == 404
+
+    conn = cli.app.state.conn
+    assert conn.execute("SELECT COUNT(*) AS n FROM sessions").fetchone()["n"] == 0
+
+
+def test_confirm_verify_rejeita_challenge_de_unlock(cli, monkeypatch):
+    """Sem a checagem de kind, aprovar isto batia em bytes(None) porque
+    challenges de unlock nao tem args_digest -- 500, e o challenge de unlock
+    legitimo ja tinha sido consumido (autocommit) antes do crash, sem
+    auditoria nenhuma."""
+    monkeypatch.setattr(wsvc, "verificar_asserção", lambda *a, **k: "cred-1")
+    cid = _cria_challenge_unlock(cli)
+    csrf = _csrf_de(cli.get(f"/unlock?c={cid}").text)
+
+    r = cli.post("/confirm/verify",
+                 json={"challenge_id": cid, "assertion": {"id": "cred-1"},
+                       "csrf": csrf}, headers=SFS)
+    assert r.status_code == 404
+
+    conn = cli.app.state.conn
+    assert conn.execute(
+        "SELECT COUNT(*) AS n FROM confirmations").fetchone()["n"] == 0
+    # o challenge de unlock legitimo continua pendente -- nao foi queimado
+    # por um verify que tentou usa-lo como se fosse de confirm.
+    linha = conn.execute(
+        "SELECT used_at FROM challenges WHERE challenge_id=?", (cid,)).fetchone()
+    assert linha["used_at"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -176,14 +280,12 @@ def test_unlock_verify_com_webauthn_invalido_nao_cria_sessao(cli, monkeypatch):
 def test_confirm_verify_completo_emite_token_de_confirmacao(cli, monkeypatch):
     monkeypatch.setattr(wsvc, "verificar_asserção", lambda *a, **k: "cred-1")
     args = {"id": "github"}
-    cid = cli.post("/internal/challenges",
-                   json={"kind": "confirm", "tool": "read_secret", "args": args},
-                   headers=H).json()["challenge_id"]
+    cid = _cria_challenge_confirm(cli, tool="read_secret", args=args)
     csrf = _csrf_de(cli.get(f"/confirm?c={cid}").text)
 
     r = cli.post("/confirm/verify",
                  json={"challenge_id": cid, "assertion": {"id": "cred-1"},
-                       "csrf": csrf})
+                       "csrf": csrf}, headers=SFS)
     assert r.status_code == 200
 
     resultado = cli.get(f"/internal/challenges/{cid}/result", headers=H).json()
@@ -198,11 +300,9 @@ def test_confirm_verify_completo_emite_token_de_confirmacao(cli, monkeypatch):
 
 
 def test_confirm_verify_sem_csrf_e_403(cli):
-    cid = cli.post("/internal/challenges",
-                   json={"kind": "confirm", "tool": "t", "args": {}},
-                   headers=H).json()["challenge_id"]
+    cid = _cria_challenge_confirm(cli)
     r = cli.post("/confirm/verify",
-                 json={"challenge_id": cid, "assertion": {}})
+                 json={"challenge_id": cid, "assertion": {}}, headers=SFS)
     assert r.status_code == 403
 
 
@@ -230,7 +330,7 @@ def test_registro_completo_options_e_verify(cli, monkeypatch):
                  json={"token": token, "csrf": csrf,
                        "credential": {"id": "AAAA", "rawId": "x",
                                      "type": "public-key", "response": {}},
-                       "nome": "yubikey"})
+                       "nome": "yubikey"}, headers=SFS)
     assert r.status_code == 200
     assert r.json()["credential_id"] == "cred-novo"
 
@@ -239,74 +339,147 @@ def test_registro_verify_com_bootstrap_errado_e_403(cli):
     r = cli.post("/register/verify",
                  json={"token": "errado", "csrf": "y",
                        "credential": {"id": "A", "rawId": "x",
+                                     "type": "public-key", "response": {}}},
+                 headers=SFS)
+    assert r.status_code == 403
+
+
+def test_registro_verify_sem_sec_fetch_site_e_403(cli):
+    token = cli.app.state.bootstrap
+    csrf = _csrf_de(cli.get(f"/register?t={token}").text)
+    r = cli.post("/register/verify",
+                 json={"token": token, "csrf": csrf,
+                       "credential": {"id": "A", "rawId": "x",
                                      "type": "public-key", "response": {}}})
     assert r.status_code == 403
 
 
 # ---------------------------------------------------------------------------
-# Extensao: /sessions e /sessions/revoke-all -- o dono gerencia as proprias
-# sessoes a partir do navegador que fez o unlock, via cookie HttpOnly.
+# Finding C2 (review da Task 13): GET /sessions e o antigo /sessions/revoke-all
+# baseado em cookie foram REMOVIDOS -- possuir o handle (que a propria LLM
+# recebe legitimamente, spec §9/A6) nunca pode provar identidade do dono.
+# revoke-all agora exige uma cerimonia WebAuthn fresca de verdade, igual ao
+# unlock, reusando kind="unlock" (sem mudar o CHECK de challenges).
 # ---------------------------------------------------------------------------
 
-def test_sessions_sem_cookie_e_403(cli):
-    assert cli.get("/sessions").status_code == 403
+def test_get_sessions_nao_existe_mais(cli):
+    """A rota antiga, autenticada so por posse de cookie, foi removida."""
+    assert cli.get("/sessions").status_code == 404
 
 
-def test_sessions_revoke_all_sem_cookie_e_403(cli):
-    r = cli.post("/sessions/revoke-all", json={"csrf": "y"})
-    assert r.status_code == 403
-
-
-# As quatro abaixo usam tempo REAL (nao a fixture `now`, fixa em 2025) porque
-# _sessao_atual roda time.time() de verdade -- mesma razao do comentario em
-# test_api_interna.py::test_verify_sessao_valida_grava_tool_allowed.
-
-def test_sessions_com_cookie_valido_mostra_sessao(cli):
-    import time as _time
-    conn = cli.app.state.conn
-    handle = sessions.criar(conn, "cred-1", "sub-1", int(_time.time()))
-    r = cli.get("/sessions", cookies={"vault_handle": handle})
+def test_revoke_all_pagina_cria_challenge_de_unlock(cli):
+    r = cli.get("/sessions/revoke-all")
     assert r.status_code == 200
-    d = r.json()
-    assert d["credential_id"] == "cred-1"
-    assert d["csrf"]
-
-
-def test_sessions_revoke_all_com_cookie_e_csrf_revoga_tudo(cli):
-    import time as _time
+    m = re.search(r'data-challenge="([^"]+)"', r.text)
+    assert m
     conn = cli.app.state.conn
-    handle = sessions.criar(conn, "cred-1", "sub-1", int(_time.time()))
-    csrf = cli.get("/sessions", cookies={"vault_handle": handle}).json()["csrf"]
+    linha = conn.execute("SELECT kind FROM challenges WHERE challenge_id=?",
+                         (m.group(1),)).fetchone()
+    assert linha["kind"] == "unlock"
 
-    r = cli.post("/sessions/revoke-all", json={"csrf": csrf},
-                 cookies={"vault_handle": handle})
+
+def test_revoke_all_options_sem_passkey_registrada_e_409(cli):
+    pagina = cli.get("/sessions/revoke-all").text
+    cid = re.search(r'data-challenge="([^"]+)"', pagina).group(1)
+    assert cli.get(f"/sessions/revoke-all/options?c={cid}").status_code == 409
+
+
+def test_revoke_all_verify_sem_csrf_e_403(cli):
+    pagina = cli.get("/sessions/revoke-all").text
+    cid = re.search(r'data-challenge="([^"]+)"', pagina).group(1)
+    r = cli.post("/sessions/revoke-all/verify",
+                 json={"challenge_id": cid, "assertion": {}}, headers=SFS)
+    assert r.status_code == 403
+
+
+def test_revoke_all_verify_sem_sec_fetch_site_e_403(cli):
+    pagina = cli.get("/sessions/revoke-all").text
+    cid = re.search(r'data-challenge="([^"]+)"', pagina).group(1)
+    csrf = _csrf_de(pagina)
+    r = cli.post("/sessions/revoke-all/verify",
+                 json={"challenge_id": cid, "assertion": {}, "csrf": csrf})
+    assert r.status_code == 403
+
+
+def test_revoke_all_verify_com_bare_handle_nao_revoga_nada(cli):
+    """O ataque que o Finding C2 provou: so ter o handle (sem NENHUM toque
+    de passkey) nao pode mais derrubar as sessoes de todo mundo. Sem uma
+    cerimonia WebAuthn valida, nem um challenge_id/csrf real emitido pela
+    pagina passam pela verificacao -- so apresentar o handle como cookie ou
+    no corpo simplesmente nao e mais aceito em lugar nenhum."""
+    conn = cli.app.state.conn
+    sessions.criar(conn, "cred-1", "sub-1", int(_time.time()))
+    r = cli.post("/sessions/revoke-all/verify",
+                 json={"challenge_id": "vh_qualquer_coisa", "assertion": {},
+                       "csrf": "y"}, headers=SFS)
+    assert r.status_code in (403, 404)
+    assert conn.execute(
+        "SELECT COUNT(*) AS n FROM sessions WHERE revoked_at IS NOT NULL"
+    ).fetchone()["n"] == 0
+
+
+def test_revoke_all_verify_com_webauthn_invalido_nao_revoga(cli, monkeypatch):
+    def falha(*a, **k):
+        raise wsvc.ErroWebAuthn("assinatura invalida")
+    monkeypatch.setattr(wsvc, "verificar_asserção", falha)
+
+    conn = cli.app.state.conn
+    sessions.criar(conn, "cred-1", "sub-1", int(_time.time()))
+
+    pagina = cli.get("/sessions/revoke-all").text
+    cid = re.search(r'data-challenge="([^"]+)"', pagina).group(1)
+    csrf = _csrf_de(pagina)
+
+    r = cli.post("/sessions/revoke-all/verify",
+                 json={"challenge_id": cid, "assertion": {}, "csrf": csrf},
+                 headers=SFS)
+    assert r.status_code == 403
+    assert conn.execute(
+        "SELECT COUNT(*) AS n FROM sessions WHERE revoked_at IS NOT NULL"
+    ).fetchone()["n"] == 0
+
+
+def test_revoke_all_completo_com_passkey_revoga_tudo(cli, monkeypatch):
+    monkeypatch.setattr(wsvc, "verificar_asserção", lambda *a, **k: "cred-1")
+
+    conn = cli.app.state.conn
+    sessions.criar(conn, "cred-1", "sub-1", int(_time.time()))
+    sessions.criar(conn, "cred-1", "sub-2", int(_time.time()))
+
+    pagina = cli.get("/sessions/revoke-all").text
+    cid = re.search(r'data-challenge="([^"]+)"', pagina).group(1)
+    csrf = _csrf_de(pagina)
+
+    r = cli.post("/sessions/revoke-all/verify",
+                 json={"challenge_id": cid, "assertion": {"id": "cred-1"},
+                       "csrf": csrf}, headers=SFS)
     assert r.status_code == 200
-    assert r.json()["revoked"] == 1
+    assert r.json()["revoked"] == 2
 
-    linha = conn.execute(
-        "SELECT revoked_at FROM sessions").fetchone()
-    assert linha["revoked_at"] is not None
-
-
-def test_sessions_revoke_all_com_csrf_errado_e_403(cli):
-    import time as _time
     conn = cli.app.state.conn
-    handle = sessions.criar(conn, "cred-1", "sub-1", int(_time.time()))
-    cli.get("/sessions", cookies={"vault_handle": handle})
-    r = cli.post("/sessions/revoke-all", json={"csrf": "errado"},
-                 cookies={"vault_handle": handle})
-    assert r.status_code == 403
+    n_ativas = conn.execute(
+        "SELECT COUNT(*) AS n FROM sessions WHERE revoked_at IS NULL"
+    ).fetchone()["n"]
+    assert n_ativas == 0
+
+    # single-use: repetir com o mesmo challenge falha
+    r2 = cli.post("/sessions/revoke-all/verify",
+                  json={"challenge_id": cid, "assertion": {"id": "cred-1"},
+                        "csrf": csrf}, headers=SFS)
+    assert r2.status_code in (403, 404)
 
 
-def test_sessions_revoke_all_exige_origem_correta(cli):
-    import time as _time
-    conn = cli.app.state.conn
-    handle = sessions.criar(conn, "cred-1", "sub-1", int(_time.time()))
-    csrf = cli.get("/sessions", cookies={"vault_handle": handle}).json()["csrf"]
-    r = cli.post("/sessions/revoke-all", json={"csrf": csrf},
-                 cookies={"vault_handle": handle},
-                 headers={"Origin": "https://malicioso.example"})
-    assert r.status_code == 403
+def test_revoke_all_verify_rejeita_challenge_de_confirm(cli, monkeypatch):
+    """Mesma checagem de kind (Finding C1) tambem vale aqui: revoke-all
+    reusa kind='unlock' de proposito, entao um challenge de confirm jamais
+    pode ser aceito nesta rota."""
+    monkeypatch.setattr(wsvc, "verificar_asserção", lambda *a, **k: "cred-1")
+    cid = _cria_challenge_confirm(cli)
+    csrf = _csrf_de(cli.get(f"/confirm?c={cid}").text)
+    r = cli.post("/sessions/revoke-all/verify",
+                 json={"challenge_id": cid, "assertion": {"id": "cred-1"},
+                       "csrf": csrf}, headers=SFS)
+    assert r.status_code == 404
 
 
 # ---------------------------------------------------------------------------

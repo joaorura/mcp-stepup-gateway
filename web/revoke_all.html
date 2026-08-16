@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <title>Revogar todas as sessoes</title>
+  <link rel="stylesheet" href="/static/base.css">
+</head>
+<body>
+  <main>
+    <h1>Revogar todas as sessoes</h1>
+    <p class="aviso">Isto derruba IMEDIATAMENTE toda sessao de leitura ativa,
+       inclusive qualquer conversa em andamento que esteja usando uma. So
+       use se suspeitar que um handle vazou. Exige uma nova aprovacao com a
+       sua passkey -- nao basta ter um handle antigo em maos.</p>
+    <button id="ir">Revogar com passkey</button>
+    <p id="status" role="status"></p>
+  </main>
+  <script src="/static/webauthn.js"></script>
+  <script src="/static/revoke_all.js"
+          data-challenge="{{challenge_id}}" data-csrf="{{csrf}}"></script>
+</body>
+</html>

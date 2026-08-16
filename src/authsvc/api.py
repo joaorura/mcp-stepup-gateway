@@ -4,13 +4,12 @@ As internas exigem X-Gateway-Key e nunca sao expostas pelo tunel; as
 publicas nunca recebem essa chave. Essa separacao e o que impede o mundo
 externo de criar challenges arbitrarios.
 """
-import hashlib
 import hmac
 import secrets
 import threading
 import time
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -67,7 +66,9 @@ class VerificarRegistro(BaseModel):
     nome: str = "passkey"
 
 
-class RevogarSessoes(BaseModel):
+class VerificarRevogacao(BaseModel):
+    challenge_id: str
+    assertion: dict
     csrf: str = ""
 
 
@@ -191,6 +192,16 @@ def criar_app(cfg: AppConfig) -> FastAPI:
         if origem is not None and origem != cfg.origin:
             raise HTTPException(status_code=403, detail="origem invalida")
 
+    def _checa_sec_fetch_site(request: Request) -> None:
+        # Fetch Metadata: navegadores modernos mandam este header em TODA
+        # requisicao de fetch()/XHR, mesmo same-origin -- diferente do
+        # Origin (que so vem em alguns casos), este e dificil de forjar sem
+        # ser, de fato, o proprio navegador nesta mesma pagina. Exigir a
+        # presenca (nao so validar quando presente) fecha o caminho de um
+        # atacante disparando POST cru sem passar por um navegador real.
+        if request.headers.get("sec-fetch-site") != "same-origin":
+            raise HTTPException(status_code=403, detail="sec-fetch-site invalido")
+
     def _checa_csrf(cid: str, enviado: str) -> None:
         # Checado ANTES de qualquer verificacao WebAuthn -- rejeita rapido,
         # sem gastar a criptografia cara, quando o token nao bate.
@@ -207,15 +218,21 @@ def criar_app(cfg: AppConfig) -> FastAPI:
         """SELECT sem lock proprio -- so chamar de dentro de um `with lock:`
         ja adquirido (rotas de verify) ou via _pendente(), que adquire por
         voce. Nunca chame isto fora de um lock: e exatamente o acesso
-        concorrente sem exclusao mutua que corrompeu a conexao na Task 10."""
+        concorrente sem exclusao mutua que corrompeu a conexao na Task 10.
+
+        NAO filtra por `kind` -- quem chama e responsavel por comparar
+        `linha["kind"]` com o que espera antes de usar qualquer outro campo
+        da linha. Ver Finding C1 do review da Task 13: sem essa checagem,
+        um challenge de unlock e um de confirm sao intercambiaveis (a tela
+        errada renderiza vazia, ou pior, aprova o nivel errado)."""
         return conn.execute(
             "SELECT * FROM challenges WHERE challenge_id=? AND used_at IS NULL"
             " AND expires_at >= ?", (cid, agora)).fetchone()
 
-    def _pendente(cid: str):
+    def _pendente(cid: str, kind: str):
         with lock:
             linha = _linha_pendente(cid, int(time.time()))
-        if linha is None:
+        if linha is None or linha["kind"] != kind:
             raise HTTPException(status_code=404, detail="challenge invalido")
         return linha
 
@@ -225,10 +242,10 @@ def criar_app(cfg: AppConfig) -> FastAPI:
                 "SELECT credential_id FROM credentials").fetchall()
         return [r["credential_id"] for r in linhas]
 
-    def _opcoes_para(cid: str) -> dict:
+    def _opcoes_para(cid: str, kind: str) -> dict:
         with lock:
             linha = _linha_pendente(cid, int(time.time()))
-            if linha is None:
+            if linha is None or linha["kind"] != kind:
                 raise HTTPException(status_code=404, detail="challenge invalido")
             cred_ids = [r["credential_id"] for r in conn.execute(
                 "SELECT credential_id FROM credentials").fetchall()]
@@ -237,50 +254,28 @@ def criar_app(cfg: AppConfig) -> FastAPI:
         return wsvc.opcoes_asserção(wcfg, bytes(linha["webauthn_challenge"]),
                                     cred_ids)
 
-    def _hash_handle(handle: str) -> bytes:
-        return hashlib.sha256(handle.encode("utf-8")).digest()
-
-    def _sessao_atual(request: Request):
-        """Sessao do navegador que fez o unlock, provada pelo cookie HttpOnly.
-
-        Nao reusa sessions.verificar: aquela funcao exige oauth_subject, que
-        so faz sentido para a chamada de tool da LLM via gateway. Aqui quem
-        prova posse e o proprio navegador dono do cookie -- por isso a
-        checagem e feita direto contra a tabela.
-        """
-        handle = request.cookies.get("vault_handle", "")
-        if not handle:
-            return None
-        agora = int(time.time())
-        with lock:
-            return conn.execute(
-                "SELECT * FROM sessions WHERE handle_sha256=? AND"
-                " revoked_at IS NULL AND absolute_expires_at >= ? AND"
-                " idle_expires_at >= ?",
-                (_hash_handle(handle), agora, agora)).fetchone()
-
     # --- unlock: aprova leitura por 15 minutos ---
 
     @app.get("/unlock")
     def tela_unlock(c: str = ""):
-        _pendente(c)
+        _pendente(c, "unlock")
         csrf = secrets.token_urlsafe(24)
         csrf_por_challenge[c] = csrf
         return web.render("unlock.html", challenge_id=c, csrf=csrf)
 
     @app.get("/unlock/options")
     def opcoes_unlock(c: str = ""):
-        return _opcoes_para(c)
+        return _opcoes_para(c, "unlock")
 
     @app.post("/unlock/verify")
-    def verificar_unlock(body: VerificarUnlock, request: Request,
-                         response: Response) -> dict:
+    def verificar_unlock(body: VerificarUnlock, request: Request) -> dict:
         _checa_origem(request)
+        _checa_sec_fetch_site(request)
         _checa_csrf(body.challenge_id, body.csrf)
         agora = int(time.time())
         with lock:
             linha = _linha_pendente(body.challenge_id, agora)
-            if linha is None:
+            if linha is None or linha["kind"] != "unlock":
                 raise HTTPException(status_code=404, detail="challenge invalido")
             try:
                 cred_id = wsvc.verificar_asserção(
@@ -295,23 +290,22 @@ def criar_app(cfg: AppConfig) -> FastAPI:
                                     agora, mcp_session_id=linha["mcp_session_id"])
             # payload e o UNICO jeito do handle sair daqui -- o gateway o
             # retira via /internal/challenges/{id}/result. O corpo desta
-            # resposta HTTP nunca devolve o handle em claro.
+            # resposta HTTP nunca devolve o handle em claro, e nao ha cookie:
+            # posse do handle nao pode virar prova de identidade do dono (o
+            # mesmo handle e deliberadamente visivel para a LLM -- ver
+            # Finding C2 do review da Task 13).
             challenges.guardar_resultado(conn, body.challenge_id,
                                          handle.encode("utf-8"), agora)
             audit.registrar(conn, agora, "UNLOCK_OK", "ok", cred_id=cred_id,
                             handle=handle)
         csrf_por_challenge.pop(body.challenge_id, None)
-        # Cookie proprio do navegador (separado do payload acima) para que a
-        # tela /sessions funcione sem reexpor o handle em JavaScript.
-        response.set_cookie("vault_handle", handle, httponly=True, secure=True,
-                            samesite="strict", max_age=sessions.TTL_ABSOLUTO)
         return {"ok": True}
 
     # --- confirm: aprova UMA execucao de UMA tool com args exatos ---
 
     @app.get("/confirm")
     def tela_confirm(c: str = ""):
-        linha = _pendente(c)
+        linha = _pendente(c, "confirm")
         csrf = secrets.token_urlsafe(24)
         csrf_por_challenge[c] = csrf
         # Argumentos vem do auth-service (coluna args_json, gravada no
@@ -323,16 +317,17 @@ def criar_app(cfg: AppConfig) -> FastAPI:
 
     @app.get("/confirm/options")
     def opcoes_confirm(c: str = ""):
-        return _opcoes_para(c)
+        return _opcoes_para(c, "confirm")
 
     @app.post("/confirm/verify")
     def verificar_confirm(body: VerificarConfirm, request: Request) -> dict:
         _checa_origem(request)
+        _checa_sec_fetch_site(request)
         _checa_csrf(body.challenge_id, body.csrf)
         agora = int(time.time())
         with lock:
             linha = _linha_pendente(body.challenge_id, agora)
-            if linha is None:
+            if linha is None or linha["kind"] != "confirm":
                 raise HTTPException(status_code=404, detail="challenge invalido")
             try:
                 cred_id = wsvc.verificar_asserção(
@@ -376,6 +371,7 @@ def criar_app(cfg: AppConfig) -> FastAPI:
     @app.post("/register/verify")
     def verificar_registro_web(body: VerificarRegistro, request: Request) -> dict:
         _checa_origem(request)
+        _checa_sec_fetch_site(request)
         _valida_bootstrap(body.token)
         _checa_csrf(body.token, body.csrf)
         challenge = registro_challenge.get(body.token)
@@ -394,34 +390,57 @@ def criar_app(cfg: AppConfig) -> FastAPI:
         csrf_por_challenge.pop(body.token, None)
         return {"ok": True, "credential_id": cred_id}
 
-    # --- sessions: o proprio dono ve/revoga as sessoes que criou no navegador ---
+    # --- revoke-all: derruba TODAS as sessoes ativas -----------------------
+    #
+    # So com toque de passkey FRESCO -- nunca por posse de um handle/cookie.
+    # Um handle vazado (pro LLM, ou pra quem reabrir a mesma conversa
+    # compartilhada -- cenario A8 da spec) so compra L1 de leitura; se
+    # bastasse apresentar o handle para derrubar todas as sessoes do dono,
+    # o vazamento viraria uma negacao de servico trivial (Finding C2).
+    #
+    # Reusa kind="unlock" de proposito -- mesma cerimonia de asserção do
+    # unlock normal, sem precisar de um novo valor no CHECK de `challenges`.
+    # A propria rota cria o challenge (como /register cria o seu), porque
+    # quem inicia este fluxo e o navegador do dono diretamente, nao o
+    # gateway: nao ha "tool call" nem args para mostrar, so uma pagina que o
+    # dono acessa por conta propria quando suspeita de vazamento.
 
-    @app.get("/sessions")
-    def tela_sessions(request: Request) -> dict:
-        linha = _sessao_atual(request)
-        if linha is None:
-            raise HTTPException(status_code=403, detail="sem sessao ativa")
-        csrf = secrets.token_urlsafe(24)
-        csrf_por_challenge[linha["handle_sha256"].hex()] = csrf
-        return {"credential_id": linha["credential_id"],
-                "expires_in": linha["absolute_expires_at"] - int(time.time()),
-                "csrf": csrf}
-
-    @app.post("/sessions/revoke-all")
-    def revogar_sessoes(body: RevogarSessoes, request: Request,
-                        response: Response) -> dict:
-        _checa_origem(request)
-        linha = _sessao_atual(request)
-        if linha is None:
-            raise HTTPException(status_code=403, detail="sem sessao ativa")
-        chave_csrf = linha["handle_sha256"].hex()
-        _checa_csrf(chave_csrf, body.csrf)
+    @app.get("/sessions/revoke-all")
+    def tela_revoke_all():
         agora = int(time.time())
         with lock:
+            cid, _ = challenges.criar(conn, "unlock", agora)
+        csrf = secrets.token_urlsafe(24)
+        csrf_por_challenge[cid] = csrf
+        return web.render("revoke_all.html", challenge_id=cid, csrf=csrf)
+
+    @app.get("/sessions/revoke-all/options")
+    def opcoes_revoke_all(c: str = ""):
+        return _opcoes_para(c, "unlock")
+
+    @app.post("/sessions/revoke-all/verify")
+    def verificar_revoke_all(body: VerificarRevogacao, request: Request) -> dict:
+        _checa_origem(request)
+        _checa_sec_fetch_site(request)
+        _checa_csrf(body.challenge_id, body.csrf)
+        agora = int(time.time())
+        with lock:
+            linha = _linha_pendente(body.challenge_id, agora)
+            if linha is None or linha["kind"] != "unlock":
+                raise HTTPException(status_code=404, detail="challenge invalido")
+            try:
+                cred_id = wsvc.verificar_asserção(
+                    conn, wcfg, bytes(linha["webauthn_challenge"]),
+                    body.assertion, agora)
+            except wsvc.ErroWebAuthn:
+                audit.registrar(conn, agora, "REVOKE_ALL_DENIED",
+                                "webauthn_invalido")
+                raise HTTPException(status_code=403, detail="verificacao invalida")
+            if challenges.consumir(conn, body.challenge_id, agora) is None:
+                raise HTTPException(status_code=409, detail="challenge ja usado")
             n = sessions.revogar_todas(conn, agora)
-            audit.registrar(conn, agora, "SESSIONS_REVOKED", "ok")
-        csrf_por_challenge.pop(chave_csrf, None)
-        response.delete_cookie("vault_handle")
+            audit.registrar(conn, agora, "SESSIONS_REVOKED", "ok", cred_id=cred_id)
+        csrf_por_challenge.pop(body.challenge_id, None)
         return {"ok": True, "revoked": n}
 
     app.state.conn = conn

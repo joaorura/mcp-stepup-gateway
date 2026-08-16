@@ -85,6 +85,10 @@ def revogar_todas(conn: sqlite3.Connection, agora: int) -> int:
 
 
 def purgar(conn: sqlite3.Connection) -> int:
-    """Remove sessoes ja mortas. Chamado no start e periodicamente."""
+    """Remove TODAS as sessoes (vivas e mortas) -- SESSION_PURGE_ON_START=true
+    (spec §9.4). Wipe incondicional, nao selecao por expiracao: so chamar no
+    start/manutencao, nunca em job periodico durante operacao normal, sob
+    pena de derrubar sessoes ativas.
+    """
     cur = conn.execute("DELETE FROM sessions")
     return cur.rowcount

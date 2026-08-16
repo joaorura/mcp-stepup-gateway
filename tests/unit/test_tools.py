@@ -53,6 +53,13 @@ async def test_check_confirmado_entrega_o_handle(c):
     assert (r["authenticated"], r["auth_handle"]) == (True, "vh_bom")
 
 
+async def test_check_confirmado_com_value_de_tipo_errado_nao_explode(c):
+    """value presente mas nao-string (dict malformado) nao pode virar AttributeError."""
+    c.resultados["c1"] = {"status": "confirmed", "value": 123}
+    r = await tools._check(c, "c1")
+    assert r["authenticated"] is False
+
+
 async def test_status_com_handle_valido(c):
     r = await tools._status(c, "vh_bom", CTX)
     assert (r["authenticated"], r["expires_in"]) == (True, 700)

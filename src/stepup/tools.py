@@ -43,9 +43,10 @@ async def _check(cliente, challenge_id: str) -> dict:
         return {"authenticated": False, "status": "pending",
                 "instructions": "Ainda nao aprovado. Aguarde e tente de novo."}
     valor = d.get("value")
-    if not valor:
-        # confirmado mas sem valor e resposta malformada do auth-service --
-        # nao ha handle/token para entregar, entao nao autentica.
+    if not isinstance(valor, str) or not valor:
+        # confirmado mas sem valor (ou com tipo errado) e resposta malformada
+        # do auth-service -- nao ha handle/token para entregar, entao nao
+        # autentica. startswith() so e seguro depois deste isinstance.
         return {"authenticated": False, "status": "unavailable"}
     chave = "auth_handle" if valor.startswith("vh_") else "confirmation_token"
     return {"authenticated": True, "status": "confirmed", chave: valor}

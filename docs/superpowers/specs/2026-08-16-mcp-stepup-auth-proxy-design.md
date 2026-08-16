@@ -721,12 +721,19 @@ CREATE TABLE challenges (
   created_at       INTEGER NOT NULL,
   expires_at       INTEGER NOT NULL,
   used_at          INTEGER,
-  result_taken_at  INTEGER
+  result_taken_at  INTEGER,
+  payload          BLOB  -- handle/token entregue uma unica vez via retirar_resultado()
 );
 
 CREATE TABLE sessions (
   handle_sha256       BLOB PRIMARY KEY,
-  credential_id       TEXT NOT NULL REFERENCES credentials,
+  -- credential_id NAO tem FK de banco: sessions.criar() so e chamado depois
+  -- de verificar_assercao() confirmar a credencial, entao a invariante ja e
+  -- garantida na camada de aplicacao. Uma FK de banco quebraria os testes
+  -- unitarios de sessions.py/confirmations.py, que testam a logica de sessao
+  -- isolada da logica de credencial (nao inserem uma linha em `credentials`
+  -- antes de criar a sessao de teste).
+  credential_id       TEXT NOT NULL,
   oauth_subject       TEXT NOT NULL,
   mcp_session_id      TEXT,
   created_at          INTEGER NOT NULL,

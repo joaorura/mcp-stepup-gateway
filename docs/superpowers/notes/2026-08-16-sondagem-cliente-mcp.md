@@ -9,10 +9,10 @@ verificar mecanicamente o proxy de sondagem). Os Steps 2-4 -- rodar contra um
 túnel de verdade com um Custom Connector conectado a uma conversa real do
 Claude.ai -- exigem uma pessoa fazendo isso fora desta sessão de código, e
 **não foram executados aqui**. O que segue é (a) o script pronto para uso,
-(b) instruções para quem for rodar os Steps 2-4 depois, (c) um achado da
-verificação mecânica que muda como esse alguém deve interpretar o log, e
-(d) a decisão provisória que o controlador já tomou para não bloquear T8/T15
-enquanto a sondagem real não roda.
+(b) instruções para quem for rodar os Steps 2-4 depois, (c) a verificação
+mecânica feita nesta rodada (prova que o script funciona localmente, sem
+cliente real), e (d) a decisão provisória que o controlador já tomou para
+não bloquear T8/T15 enquanto a sondagem real não roda.
 
 ## O que `scripts/probe_gateway.py` faz
 
@@ -29,6 +29,16 @@ Não é código de produção -- existe só para observar o que um cliente MCP r
 manda pro gateway antes de fixar decisões de design em T8 (schema com
 `_stepup_auth`/`_stepup_confirm`) e T15 (binding de transporte via
 `Mcp-Session-Id`).
+
+**Nota de implementação:** o campo `mcp_session_id` é lido com
+`get_http_headers(include={"mcp-session-id"})`, não `get_http_headers()` sem
+argumentos. `fastmcp>=3.4` exclui `mcp-session-id` do retorno por padrão
+(é hardcoded em `exclude_headers` -- pensado para não vazar o header em
+proxies, não para escondê-lo de quem lê dentro da própria tool). Sem o
+`include`, o campo sairia sempre `null` no log, mesmo com o cliente mandando
+o header -- verificado tanto lendo o código-fonte da lib quanto rodando o
+script antes e depois da correção (ver `tests/test_probe_gateway.py`, que
+confirma o valor sendo capturado e estável dentro de uma mesma conexão).
 
 ## Como rodar os Steps 2-4 (instruções para quem for executar depois)
 
@@ -51,42 +61,26 @@ manda pro gateway antes de fixar decisões de design em T8 (schema com
 5. Atualizar a seção **Decisão** abaixo trocando "provisória" por definitiva,
    e ajustar T8/T15 se o achado real divergir do assumido aqui.
 
-## Achado da verificação mecânica (feita nesta rodada, sem cliente real)
+## Verificação mecânica (feita nesta rodada, sem cliente real)
 
 `scripts/probe_gateway.py` foi verificado localmente: sobe via HTTP de
 verdade, aceita chamadas de um cliente MCP real (`fastmcp.Client` +
 `StreamableHttpTransport`) e grava `logs/probe.jsonl` com os 4 campos
-esperados. Testes em `tests/test_probe_gateway.py`
-(`test_probe_echo_grava_log_com_campos_esperados`,
-`test_probe_echo_grava_uma_linha_por_chamada`), passando.
+esperados -- incluindo `mcp_session_id` capturado de verdade (não `null`) e
+estável entre chamadas dentro da mesma conexão. Testes em
+`tests/test_probe_gateway.py`:
 
-Um achado da própria mecânica do script, **não** do comportamento do cliente
-real, mas relevante para quem for rodar os Steps 2-4:
+- `test_probe_echo_grava_log_com_campos_esperados` -- os 4 campos aparecem,
+  com os valores certos, e `mcp_session_id` é uma string não-vazia.
+- `test_probe_echo_grava_uma_linha_por_chamada` -- log é append-only.
+- `test_probe_echo_mesma_conexao_mesmo_mcp_session_id` -- duas chamadas na
+  mesma conexão MCP logam o **mesmo** `Mcp-Session-Id`, confirmando a
+  metade "estável dentro de uma sessão" da pergunta que a Task 1 existe
+  para responder localmente. A outra metade -- se é **distinto entre
+  conversas diferentes** de um cliente real como o Claude.ai -- só um
+  cliente real responde; é o que os Steps 2-4 acima existem para checar.
 
-- `fastmcp>=3.4` (versão instalada: 3.4.7): `get_http_headers()` **exclui
-  `mcp-session-id` por padrão** da lista de headers que devolve, mesmo quando
-  o header está de fato presente na requisição HTTP. Confirmado de duas
-  formas: (1) leitura do código-fonte de `fastmcp.server.dependencies.
-  get_http_headers` -- `mcp-session-id` está hardcoded no `exclude_headers`
-  usado quando `include_all=False` (o padrão, e o que o script usa); (2)
-  `curl` bruto contra um `probe_gateway.py` rodando localmente confirma que o
-  servidor **manda** o header `mcp-session-id` na resposta do `initialize`
-  (ex.: `mcp-session-id: 08477f0bf1d64be4af98e378a5432fbd`), mas uma chamada
-  de tool completa via cliente MCP real registra `"mcp_session_id": null` no
-  log mesmo assim.
-- Ou seja: **como o script está escrito agora, `mcp_session_id` vai sair
-  sempre `null` no log**, independentemente do que o cliente real mandar.
-  Isso não é evidência de que o `Mcp-Session-Id` está ausente -- é a própria
-  lib filtrando antes do script ver o header.
-- Por instrução do controlador desta rodada, o script foi mantido **exatamente
-  como especificado no brief** (não foi corrigido aqui). Quem for rodar os
-  Steps 2-4 precisa primeiro trocar a linha
-  `headers = dict(get_http_headers() or {})` por
-  `headers = dict(get_http_headers(include={"mcp-session-id"}) or {})`
-  (ou `include_all=True`) em `scripts/probe_gateway.py` -- senão a sondagem
-  real vai "confirmar" que o `Mcp-Session-Id` está sempre ausente por um
-  motivo errado, e a decisão 2 da spec sai invalidada por um bug de
-  configuração, não por um dado real sobre o cliente.
+Todos os 3 testes passam (`uv run pytest tests/test_probe_gateway.py -v`).
 
 ## Decisão (provisória)
 

@@ -110,15 +110,14 @@ async def test_probe_echo_grava_log_com_campos_esperados(probe_server):
     assert registro["mensagem"] == "a"
     assert registro["user_agent"] == "pytest-probe/1.0"
 
-    # CAVEAT descoberto aqui, nao no README de ninguem: get_http_headers()
-    # (fastmcp>=3.4) exclui "mcp-session-id" por padrao da lista retornada,
-    # mesmo quando o header existe de fato na requisicao HTTP (confirmado
-    # via curl bruto contra o mesmo endpoint: o servidor manda o header
-    # "mcp-session-id" na resposta do initialize). Ou seja, o campo
-    # mcp_session_id do probe.jsonl sera SEMPRE None com o script como esta
-    # -- isso e um artefato da biblioteca, nao um dado sobre o cliente real.
-    # Ver Decisao (provisoria) em docs/.../2026-08-16-sondagem-cliente-mcp.md.
-    assert registro["mcp_session_id"] is None
+    # get_http_headers(include={"mcp-session-id"}) faz o campo aparecer de
+    # verdade: o servidor atribui o Mcp-Session-Id no handshake e o
+    # StreamableHttpTransport do cliente reenvia em toda chamada seguinte,
+    # sem o cliente precisar setar o header manualmente. Sem o `include`,
+    # esse campo sairia sempre None (get_http_headers exclui
+    # "mcp-session-id" por padrao) -- ver nota no arquivo de sondagem.
+    assert isinstance(registro["mcp_session_id"], str)
+    assert registro["mcp_session_id"]
 
 
 async def test_probe_echo_grava_uma_linha_por_chamada(probe_server):
@@ -133,3 +132,34 @@ async def test_probe_echo_grava_uma_linha_por_chamada(probe_server):
     for linha in linhas:
         registro = json.loads(linha)
         assert registro["probe_recebido"] == "x"
+        assert registro["mcp_session_id"]
+
+
+async def test_probe_echo_mesma_conexao_mesmo_mcp_session_id(probe_server):
+    """Duas chamadas na MESMA conexao MCP devem logar o mesmo Mcp-Session-Id.
+
+    Prova que o campo nao so aparece (teste anterior), mas e estavel entre
+    chamadas dentro de uma unica sessao de transporte -- a metade "estavel"
+    da pergunta que a Task 1 existe para responder (a outra metade, se e
+    ESTAVEL/DISTINTO entre conversas reais do Claude.ai, so um cliente real
+    responde; ver docs/superpowers/notes/2026-08-16-sondagem-cliente-mcp.md).
+    """
+    porta, log_path = probe_server
+    transport = StreamableHttpTransport(
+        f"http://127.0.0.1:{porta}/mcp",
+        headers={"User-Agent": "pytest-probe/1.0"},
+    )
+    async with Client(transport) as client:
+        await asyncio.wait_for(
+            client.call_tool("probe_echo", {"mensagem": "a", "_probe": "x"}), timeout=15
+        )
+        await asyncio.wait_for(
+            client.call_tool("probe_echo", {"mensagem": "a", "_probe": "x"}), timeout=15
+        )
+
+    linhas = log_path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(linhas) == 2
+    sessao_1 = json.loads(linhas[0])["mcp_session_id"]
+    sessao_2 = json.loads(linhas[1])["mcp_session_id"]
+    assert sessao_1 and sessao_2
+    assert sessao_1 == sessao_2

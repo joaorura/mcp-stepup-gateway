@@ -16,7 +16,7 @@ mcp = FastMCP("probe")
 @mcp.tool
 def probe_echo(mensagem: str, _probe: str = "") -> str:
     """Ferramenta de sondagem. Registra headers e o valor de _probe."""
-    headers = dict(get_http_headers() or {})
+    headers = dict(get_http_headers(include={"mcp-session-id"}) or {})
     registro = {
         "mcp_session_id": headers.get("mcp-session-id"),
         "user_agent": headers.get("user-agent"),

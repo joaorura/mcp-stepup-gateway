@@ -20,10 +20,17 @@ _DESC_CONFIRM = ("Token de confirmacao para esta operacao especifica, "
 
 
 def injetar(schema: dict, nivel: int) -> dict:
-    """Devolve uma copia do schema com os campos exigidos pelo nivel."""
-    if nivel <= 0:
-        return schema
+    """Devolve uma copia do schema com os campos exigidos pelo nivel.
+
+    Copia sempre, mesmo em nivel <= 0: o retorno alimenta list_tools do
+    middleware, que roda contra o registry compartilhado de tools. Devolver
+    a mesma referencia seria uma armadilha de aliasing -- qualquer consumidor
+    que trate o retorno como isolado (cache, metadados por request) mutaria
+    o dict original compartilhado entre sessoes.
+    """
     novo = copy.deepcopy(schema)
+    if nivel <= 0:
+        return novo
     props = novo.setdefault("properties", {})
     req = novo.setdefault("required", [])
 

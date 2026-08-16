@@ -9,6 +9,13 @@ def test_nivel_0_nao_muda_nada():
     assert schema.injetar(BASE, 0) == BASE
 
 
+def test_nivel_0_devolve_copia_nao_a_mesma_referencia():
+    original = {"type": "object", "properties": {}, "required": []}
+    resultado = schema.injetar(original, 0)
+    assert resultado == original
+    assert resultado is not original
+
+
 def test_nivel_1_adiciona_auth_obrigatorio():
     s = schema.injetar(BASE, 1)
     assert "_stepup_auth" in s["properties"]

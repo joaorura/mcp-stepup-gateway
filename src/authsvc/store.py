@@ -68,8 +68,17 @@ MIGRACOES: list[str] = [
 
 
 def abrir(caminho: str) -> sqlite3.Connection:
-    """Abre (ou cria) o banco com WAL e schema aplicado."""
-    conn = sqlite3.connect(caminho, isolation_level=None)
+    """Abre (ou cria) o banco com WAL e schema aplicado.
+
+    check_same_thread=False: a conexao e criada uma vez no startup da API e
+    reusada por toda requisicao HTTP, que o FastAPI despacha em threads de
+    worker diferentes da thread que abriu a conexao. Sem essa flag, sqlite3
+    recusa o acesso ("SQLite objects created in a thread can only be used in
+    that same thread") mesmo com WAL ligado -- a concorrencia so e segura
+    porque o SQLite (build padrao do Python, serialized/threadsafe) faz o
+    proprio locking interno.
+    """
+    conn = sqlite3.connect(caminho, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")

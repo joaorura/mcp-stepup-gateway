@@ -1,3 +1,6 @@
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -163,3 +166,74 @@ def test_do_ambiente_propaga_erro_de_digest_key_curta(monkeypatch):
     monkeypatch.setenv("DIGEST_KEY", "aa" * 16)  # 16 bytes, curta demais
     with pytest.raises(ValueError, match="DIGEST_KEY"):
         AppConfig.do_ambiente()
+
+
+# --- regressao: acesso concorrente a conexao sqlite compartilhada ---
+#
+# check_same_thread=False (store.py) so destrava o uso entre threads; sem um
+# lock serializando o acesso a `conn`, o cache de prepared statements do
+# modulo sqlite3 do Python nao e thread-safe e corrompe sob concorrencia real
+# -- ver task-10-report.md. Este teste dispara requisicoes de verdade em
+# paralelo (nao apenas chamadas diretas de funcao) para reproduzir o cenario
+# em que o bug apareceu: multiplas threads de worker do FastAPI batendo na
+# mesma Connection ao mesmo tempo.
+
+N_THREADS = 8
+REQS_POR_THREAD = 15
+
+
+def test_verify_concorrente_nao_corrompe_a_conexao_compartilhada(cli):
+    from src.authsvc import sessions
+
+    conn = cli.app.state.conn
+    handle = sessions.criar(conn, "cred-1", "sub-1", int(time.time()))
+
+    def bater():
+        respostas = []
+        for _ in range(REQS_POR_THREAD):
+            r = cli.post("/internal/sessions/verify",
+                        json={"handle": handle, "tool": "obsidian_search",
+                              "oauth_subject": "sub-1"}, headers=H)
+            respostas.append(r)
+        return respostas
+
+    with ThreadPoolExecutor(max_workers=N_THREADS) as pool:
+        futuros = [pool.submit(bater) for _ in range(N_THREADS)]
+        resultados = [f.result() for f in futuros]  # propaga excecao, se houver
+
+    todas = [r for grupo in resultados for r in grupo]
+    assert len(todas) == N_THREADS * REQS_POR_THREAD
+    for r in todas:
+        assert r.status_code == 200
+        assert r.json()["valid"] is True
+
+    # cada requisicao bem-sucedida grava exatamente uma linha de auditoria --
+    # se o lock vazasse uma corrida, o total divergiria da contagem esperada.
+    total_audit = conn.execute(
+        "SELECT COUNT(*) AS n FROM audit_log WHERE event='TOOL_ALLOWED'"
+    ).fetchone()["n"]
+    assert total_audit == N_THREADS * REQS_POR_THREAD
+
+
+def test_challenges_concorrentes_nao_corrompem_a_conexao_compartilhada(cli):
+    def bater():
+        respostas = []
+        for _ in range(REQS_POR_THREAD):
+            r = cli.post("/internal/challenges", json={"kind": "unlock"},
+                        headers=H)
+            respostas.append(r)
+        return respostas
+
+    with ThreadPoolExecutor(max_workers=N_THREADS) as pool:
+        futuros = [pool.submit(bater) for _ in range(N_THREADS)]
+        resultados = [f.result() for f in futuros]
+
+    todas = [r for grupo in resultados for r in grupo]
+    assert len(todas) == N_THREADS * REQS_POR_THREAD
+    ids = set()
+    for r in todas:
+        assert r.status_code == 200
+        ids.add(r.json()["challenge_id"])
+    # todo challenge_id e unico -- nenhuma corrida fez duas respostas
+    # colidirem ou uma escrita pisar na outra.
+    assert len(ids) == N_THREADS * REQS_POR_THREAD

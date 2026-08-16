@@ -1,0 +1,79 @@
+"""Persistencia SQLite do auth-service.
+
+Este modulo nao tem regra de negocio -- so abre a conexao, aplica o schema
+e devolve. Quem decide o que e sessao valida e src/authsvc/sessions.py.
+
+WAL e ligado porque a API tem leitores concorrentes (verify de sessao em
+toda tool call) e um escritor; sem WAL, um SELECT bloqueia o INSERT do
+audit log e a latencia da tool call vira refem do log.
+"""
+import sqlite3
+
+MIGRACOES: list[str] = [
+    """CREATE TABLE IF NOT EXISTS credentials (
+        credential_id TEXT PRIMARY KEY,
+        public_key    BLOB NOT NULL,
+        sign_count    INTEGER NOT NULL DEFAULT 0,
+        aaguid        TEXT,
+        name          TEXT,
+        created_at    INTEGER NOT NULL,
+        last_used_at  INTEGER
+    )""",
+    """CREATE TABLE IF NOT EXISTS challenges (
+        challenge_id       TEXT PRIMARY KEY,
+        kind               TEXT NOT NULL CHECK (kind IN ('unlock','confirm')),
+        webauthn_challenge BLOB NOT NULL,
+        tool_name          TEXT,
+        args_digest        BLOB,
+        mcp_session_id     TEXT,
+        oauth_subject      TEXT,
+        created_at         INTEGER NOT NULL,
+        expires_at         INTEGER NOT NULL,
+        used_at            INTEGER,
+        result_taken_at    INTEGER,
+        payload            BLOB
+    )""",
+    """CREATE TABLE IF NOT EXISTS sessions (
+        handle_sha256       BLOB PRIMARY KEY,
+        credential_id       TEXT NOT NULL,
+        oauth_subject       TEXT NOT NULL,
+        mcp_session_id      TEXT,
+        created_at          INTEGER NOT NULL,
+        absolute_expires_at INTEGER NOT NULL,
+        idle_expires_at     INTEGER NOT NULL,
+        revoked_at          INTEGER
+    )""",
+    """CREATE TABLE IF NOT EXISTS confirmations (
+        token_sha256 BLOB PRIMARY KEY,
+        args_digest  BLOB NOT NULL,
+        tool_name    TEXT NOT NULL,
+        expires_at   INTEGER NOT NULL,
+        consumed_at  INTEGER
+    )""",
+    """CREATE TABLE IF NOT EXISTS audit_log (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts              INTEGER NOT NULL,
+        event           TEXT NOT NULL,
+        tool_name       TEXT,
+        level           INTEGER,
+        outcome         TEXT NOT NULL,
+        cred_id         TEXT,
+        handle_prefix   TEXT,
+        args_digest_hex TEXT,
+        detail          TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS ix_ch_exp ON challenges (expires_at)",
+    "CREATE INDEX IF NOT EXISTS ix_se_exp ON sessions (absolute_expires_at)",
+]
+
+
+def abrir(caminho: str) -> sqlite3.Connection:
+    """Abre (ou cria) o banco com WAL e schema aplicado."""
+    conn = sqlite3.connect(caminho, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=3000")
+    for ddl in MIGRACOES:
+        conn.execute(ddl)
+    return conn

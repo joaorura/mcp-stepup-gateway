@@ -1,0 +1,81 @@
+/* Estilo minimo, sem framework -- uma dependencia a menos, uma CSP mais
+   simples de justificar (style-src 'self' basta, nada de CDN). */
+:root {
+  color-scheme: light dark;
+  --fg: #1b1b1b;
+  --bg: #fafafa;
+  --accent: #2a5adf;
+  --aviso-bg: #fff3cd;
+  --aviso-fg: #664d03;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #eaeaea;
+    --bg: #16181c;
+    --accent: #6fa1ff;
+    --aviso-bg: #3a2f0b;
+    --aviso-fg: #ffd97a;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: 2rem 1rem;
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+main {
+  max-width: 32rem;
+  margin: 0 auto;
+}
+
+h1 { font-size: 1.4rem; }
+h2 { font-size: 1.1rem; }
+
+p.aviso {
+  background: var(--aviso-bg);
+  color: var(--aviso-fg);
+  padding: 0.75rem 1rem;
+  border-radius: 0.4rem;
+}
+
+section.operacao {
+  border: 1px solid color-mix(in srgb, var(--fg) 20%, transparent);
+  border-radius: 0.4rem;
+  padding: 0.75rem 1rem;
+  margin: 1rem 0;
+}
+
+pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  padding: 0.5rem;
+  border-radius: 0.3rem;
+}
+
+button {
+  font-size: 1rem;
+  padding: 0.6rem 1.2rem;
+  border: none;
+  border-radius: 0.4rem;
+  background: var(--accent);
+  color: #fff;
+  cursor: pointer;
+}
+
+button:disabled { opacity: 0.6; cursor: default; }
+
+input[type="text"] {
+  font-size: 1rem;
+  padding: 0.4rem 0.6rem;
+  width: 100%;
+  margin: 0.4rem 0 1rem;
+}
+
+#status { min-height: 1.2rem; }

@@ -2,6 +2,7 @@
 name = "mcp-stepup-gateway"
 version = "0.1.0"
 description = "Middleware MCP com autenticacao em nivel de uso (passkey + confirmacao transacional)"
+license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
     "fastmcp>=3.4",

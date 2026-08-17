@@ -1,0 +1,109 @@
+# policies/policy.yaml -- politica REAL para o backend @oomkapwn/enquire-mcp
+# (vault Obsidian), usada em producao pelo docker-compose.yml
+# (POLICY_PATH=/app/policies/policy.yaml). Para o exemplo generico/comentado
+# linha a linha, ver policies/policy.example.yaml.
+#
+# PROVENIENCIA DOS NOMES DE TOOL (importante para quem revisar isto depois):
+#
+# Os nomes abaixo NAO sao um chute a partir do padrao `obsidian_*` do
+# policy.example.yaml -- foram obtidos de duas fontes cruzadas durante a
+# Task 20:
+#
+#   1. Uma instancia real do enquire-mcp conectada ao ambiente onde esta
+#      policy foi escrita (mesma familia de tools, dois modos: uma conexao
+#      com todas as tools, outra restrita -- o que deixa visivel, por
+#      diferenca de conjunto, exatamente quais tools sao as de escrita
+#      controladas por `--enable-write`).
+#   2. O repositorio oficial (github.com/oomkapwn/enquire-mcp, llms.txt):
+#      confirma "46 MCP tools", "Read-only by default. The write tools are
+#      gated behind --enable-write; without it the server exposes only
+#      read/search" -- e a contagem de tools de escrita bate com a
+#      diferenca observada no passo 1.
+#
+# ATENCAO -- isto NAO substitui verificacao ao vivo: `npx -y` baixa a versao
+# mais recente do pacote a cada subida do container `backend` (ver
+# docker/docker-compose.yml), entao a superficie de tools pode mudar sem
+# aviso entre um deploy e outro. ANTES de considerar isto valido para
+# producao, chame `tools/list` contra o gateway rodando de verdade e
+# confirme que:
+#   (a) toda tool nova aparece coberta por uma regra explicita, OU aceita
+#       cair no default_level: 2 (o comportamento seguro por desenho --
+#       ver src/stepup/policy.py: "tool que ninguem classificou cai no
+#       nivel 2");
+#   (b) nenhuma tool de escrita/delete escapou para nivel 0 ou 1.
+#
+# Divergencia notada com a spec: a tabela ilustrativa em
+# docs/superpowers/specs/2026-08-16-mcp-stepup-auth-proxy-design.md (secao
+# 13, "Aplicado ao enquire-mcp real") cita `vault_status` e
+# `obsidian_write_note`/`obsidian_delete*` como exemplo -- nenhuma dessas
+# tres existe na superficie real observada aqui. A tool mais proxima de
+# "status do vault" e `obsidian_stats`; nao ha tool de delete: a operacao
+# mais proxima e `obsidian_archive_note` (move a nota para uma area de
+# arquivo, nao apaga). Tratando isso como L2 por seguranca de qualquer
+# forma -- a diferenca de nome nao muda a classificacao de risco.
+
+prefix: vault
+default_level: 2          # tool desconhecida (nova, renomeada, nao mapeada) cai no nivel mais restritivo
+
+rules:
+  # --- Tools de auth injetadas pelo proprio middleware (src/stepup/tools.py) ---
+  # Tem que ficar em nivel 0 -- senao ninguem consegue obter o handle, porque
+  # a tool que da o handle passaria a exigir o handle (deadlock de bootstrap,
+  # achado na revisao da Task 15).
+  - { match: "vault_auth_unlock", level: 0 }
+  - { match: "vault_auth_check",  level: 0 }
+  - { match: "vault_auth_status", level: 0 }
+
+  # --- Leitura / busca / navegacao (L1) -----------------------------------
+  # Nao alteram o vault. Handle de sessao (15 min) basta.
+  - { match: "obsidian_search",                   level: 1 }
+  - { match: "obsidian_hyde_search",              level: 1 }
+  - { match: "obsidian_list_notes",               level: 1 }
+  - { match: "obsidian_list_bases",               level: 1 }
+  - { match: "obsidian_list_canvases",            level: 1 }
+  - { match: "obsidian_list_pdfs",                level: 1 }
+  - { match: "obsidian_list_tags",                level: 1 }
+  - { match: "obsidian_read_note",                level: 1 }
+  - { match: "obsidian_read_base",                level: 1 }
+  - { match: "obsidian_read_canvas",              level: 1 }
+  - { match: "obsidian_read_pdf",                 level: 1 }
+  - { match: "obsidian_query_base",               level: 1 }
+  - { match: "obsidian_dataview_query",           level: 1 }
+  - { match: "obsidian_frontmatter_get",          level: 1 }
+  - { match: "obsidian_frontmatter_search",       level: 1 }
+  - { match: "obsidian_get_backlinks",            level: 1 }
+  - { match: "obsidian_get_communities",          level: 1 }
+  - { match: "obsidian_get_note_neighbors",       level: 1 }
+  - { match: "obsidian_get_outbound_links",       level: 1 }
+  - { match: "obsidian_get_recent_edits",         level: 1 }
+  - { match: "obsidian_get_unresolved_wikilinks", level: 1 }
+  - { match: "obsidian_find_path",                level: 1 }
+  - { match: "obsidian_find_similar",             level: 1 }
+  - { match: "obsidian_resolve_wikilink",         level: 1 }
+  - { match: "obsidian_stale_notes",              level: 1 }
+  - { match: "obsidian_stats",                    level: 1 }
+  - { match: "obsidian_open_questions",           level: 1 }
+  - { match: "obsidian_paper_audit",              level: 1 }
+  - { match: "obsidian_validate_note_proposal",   level: 1 }  # so valida, nao grava
+  - { match: "obsidian_chat_thread_read",         level: 1 }
+  - { match: "obsidian_context_pack",             level: 1 }
+  - { match: "obsidian_ocr_pdf",                  level: 1 }  # extrai texto, nao grava no vault
+  - { match: "obsidian_open_in_ui",               level: 1 }  # abre no app local, nao expoe conteudo pelo gateway
+
+  # --- Escrita / mutacao do vault (L2) -------------------------------------
+  # Confirmacao humana com args_digest, toque de passkey por chamada.
+  # Listadas explicitamente por clareza de auditoria, ainda que
+  # default_level: 2 ja as cobrisse mesmo sem entrada aqui.
+  - { match: "obsidian_append_to_note",     level: 2 }
+  - { match: "obsidian_create_note",        level: 2 }
+  - { match: "obsidian_rename_note",        level: 2 }
+  - { match: "obsidian_archive_note",       level: 2 }  # o "delete" real do enquire-mcp -- arquiva, nao apaga, mas ainda muta o vault
+  - { match: "obsidian_replace_in_notes",   level: 2 }  # find-replace em lote -- alto risco, cobrir sempre
+  - { match: "obsidian_frontmatter_set",    level: 2 }
+  - { match: "obsidian_lint_wiki",          level: 2 }  # pode autocorrigir wikilinks -- tratar como escrita
+  - { match: "obsidian_chat_thread_append", level: 2 }
+
+rate_limits:
+  # Ponto de partida igual ao policy.example.yaml. Task 20 nao mediu volume
+  # real de uso; ajuste depois de observar o audit_log por um tempo.
+  level_1: { calls: 60, window_s: 300 }

@@ -84,6 +84,7 @@ def criar_app(cfg: AppConfig) -> FastAPI:
     lock = threading.Lock()
     if cfg.purge_on_start:
         sessions.purgar(conn)
+        challenges.purgar_expiradas(conn, int(time.time()))
 
     def exige_gateway(x_gateway_key: str = Header(default="")) -> None:
         # compare_digest, nunca == -- senao o tempo de resposta vaza quantos

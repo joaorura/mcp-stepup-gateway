@@ -10,6 +10,25 @@ def conn(tmp_path):
     return store.abrir(str(tmp_path / "t.db"))
 
 
+def test_purgar_expiradas_apaga_payload_nao_retirado(conn, now):
+    cid, _ = challenges.criar(conn, "unlock", now)
+    challenges.consumir(conn, cid, now)
+    challenges.guardar_resultado(conn, cid, b"vh_segredo", now)
+    challenges.purgar_expiradas(conn, now + 121)  # depois do TTL de unlock
+    linha = conn.execute(
+        "SELECT payload FROM challenges WHERE challenge_id=?", (cid,)
+    ).fetchone()
+    assert linha["payload"] is None
+
+
+def test_purgar_expiradas_nao_mexe_em_payload_ainda_valido(conn, now):
+    cid, _ = challenges.criar(conn, "unlock", now)
+    challenges.consumir(conn, cid, now)
+    challenges.guardar_resultado(conn, cid, b"vh_segredo", now)
+    challenges.purgar_expiradas(conn, now + 10)  # ainda dentro do TTL
+    assert challenges.retirar_resultado(conn, cid, now + 10) == b"vh_segredo"
+
+
 def test_criar_devolve_id_e_challenge_de_32_bytes(conn, now):
     cid, ch = challenges.criar(conn, "unlock", now)
     assert len(cid) >= 22

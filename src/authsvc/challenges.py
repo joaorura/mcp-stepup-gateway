@@ -90,3 +90,17 @@ def retirar_resultado(conn: sqlite3.Connection, challenge_id: str,
     conn.execute("UPDATE challenges SET payload=NULL WHERE challenge_id=?",
                  (challenge_id,))
     return linha["payload"]
+
+
+def purgar_expiradas(conn: sqlite3.Connection, agora: int) -> int:
+    """Apaga o payload de challenges expiradas nunca retiradas.
+
+    Se o gateway aprova a cerimonia mas nunca chama retirar_resultado (ex.:
+    o modelo desistiu, ou o usuario aprovou tarde demais), o handle/token em
+    claro fica em `payload` indefinidamente -- ninguem mais purga essa
+    tabela. Chamado no start, mesmo espirito de sessions.purgar.
+    """
+    cur = conn.execute(
+        "UPDATE challenges SET payload=NULL WHERE payload IS NOT NULL"
+        " AND expires_at < ?", (agora,))
+    return cur.rowcount

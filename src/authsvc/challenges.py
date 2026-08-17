@@ -66,7 +66,14 @@ def guardar_resultado(conn: sqlite3.Connection, challenge_id: str,
 
 def retirar_resultado(conn: sqlite3.Connection, challenge_id: str,
                       agora: int) -> bytes | None:
-    """Entrega o payload UMA vez. Depois disso, sempre None."""
+    """Entrega o payload UMA vez. Depois disso, sempre None.
+
+    E APAGA o payload na entrega. Ele carrega o handle (ou o token de
+    confirmacao) em CLARO -- e a unica linha do banco que os contem assim.
+    sessions.py guarda so o SHA-256 justamente para que um dump do banco nao
+    destrave nada; deixar o claro aqui depois de entregue anularia isso, e a
+    tabela de challenges nao e purgada por ninguem.
+    """
     cur = conn.execute(
         "UPDATE challenges SET result_taken_at=? WHERE challenge_id=?"
         " AND payload IS NOT NULL AND result_taken_at IS NULL",
@@ -77,4 +84,9 @@ def retirar_resultado(conn: sqlite3.Connection, challenge_id: str,
     linha = conn.execute(
         "SELECT payload FROM challenges WHERE challenge_id=?",
         (challenge_id,)).fetchone()
+    # So o vencedor do UPDATE condicional acima chega aqui, e a condicao
+    # `result_taken_at IS NULL` ja fechou a porta para todo mundo -- apagar
+    # depois de ler nao corre com ninguem.
+    conn.execute("UPDATE challenges SET payload=NULL WHERE challenge_id=?",
+                 (challenge_id,))
     return linha["payload"]

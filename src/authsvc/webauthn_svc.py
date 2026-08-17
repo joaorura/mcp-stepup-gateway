@@ -16,12 +16,23 @@ from dataclasses import dataclass
 
 import webauthn as wa
 from webauthn.helpers import base64url_to_bytes, bytes_to_base64url
+from webauthn.helpers.cose import COSEAlgorithmIdentifier
 from webauthn.helpers.structs import (
     AuthenticatorSelectionCriteria,
     PublicKeyCredentialDescriptor,
     ResidentKeyRequirement,
     UserVerificationRequirement,
 )
+
+# Sem EDDSA (-8): bug conhecido de varias versoes do gerenciador de senha
+# Bitwarden -- a extensao falha a criacao da passkey com um erro generico
+# ("Something went wrong") quando -8 aparece em pubKeyCredParams, mesmo
+# com ES256/RS256 tambem presentes. ES256 + RS256 cobrem todo autenticador
+# WebAuthn relevante (plataforma, chave fisica, gerenciadores de senha).
+_ALGS_SUPORTADOS = [
+    COSEAlgorithmIdentifier.ECDSA_SHA_256,
+    COSEAlgorithmIdentifier.RSASSA_PKCS1_v1_5_SHA_256,
+]
 
 
 class ErroWebAuthn(Exception):
@@ -51,6 +62,7 @@ def opcoes_registro(cfg: Config, challenge: bytes,
             PublicKeyCredentialDescriptor(id=base64url_to_bytes(c))
             for c in cred_ids_existentes
         ],
+        supported_pub_key_algs=_ALGS_SUPORTADOS,
     )
     return json.loads(wa.options_to_json(opcoes))
 

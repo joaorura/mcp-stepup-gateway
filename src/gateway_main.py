@@ -19,12 +19,15 @@ de src/authsvc/config.py -- nunca um default silencioso para algo que, errado,
 vira um buraco de seguranca (ex.: ALLOWED_EMAILS vazio nao pode significar
 "todo mundo passa").
 """
+import asyncio
 import logging
 import logging.handlers
 import os
+import time
 
 from dotenv import load_dotenv
-from fastmcp.client.transports import StreamableHttpTransport
+from fastmcp import Client
+from fastmcp.client.transports import ClientTransport, StreamableHttpTransport
 from fastmcp.server import create_proxy
 from fastmcp.server.auth.providers.google import GoogleProvider
 from fastmcp.server.dependencies import get_access_token, get_http_headers
@@ -39,10 +42,16 @@ load_dotenv()
 
 # Variaveis sem as quais o gateway nao pode operar com seguranca. Nenhuma
 # tem default silencioso -- ver docstring do modulo.
+#
+# BACKEND_BEARER_TOKEN esta aqui de proposito (achado do review da Task 17):
+# sem ele o gateway falava com o backend SEM Authorization nenhum, silencioso
+# -- nem o enquire-mcp reclamava na hora do proxy tentar a chamada, so mais
+# tarde, de um jeito dificil de ligar a causa raiz. Se o seu backend de fato
+# nao exige bearer, comente esta linha -- mas isso e a excecao, nao a regra.
 _OBRIGATORIAS = (
     "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "PUBLIC_BASE_URL",
     "AUTH_SERVICE_URL", "POLICY_PATH", "GATEWAY_KEY",
-    "BACKEND_URL", "ALLOWED_EMAILS",
+    "BACKEND_URL", "BACKEND_BEARER_TOKEN", "ALLOWED_EMAILS",
 )
 
 
@@ -105,6 +114,27 @@ def _identidade_atual() -> tuple[str | None, bool]:
     return email, verificado
 
 
+def _log_access(logger: logging.Logger, *, method: str, email: str | None,
+                allowed: bool, latency_s: float | None = None,
+                error: str | None = None) -> None:
+    """Uma linha de audit trail por requisicao -- permitida OU negada.
+
+    Espelha mcp-oauth-gateway/src/audit.py::log_access. RF-7 da spec pede
+    "quem acessou o que, quando" -- um log que so registra negacoes nao e
+    audit trail nenhum, e uma lista de incidentes; nunca saberia dizer o que
+    uma identidade permitida de fato fez (achado do review da Task 17).
+    """
+    quem = email or "desconhecido"
+    if error:
+        logger.warning("method=%s quem=%s permitido=%s erro=%s",
+                       method, quem, allowed, error)
+    elif not allowed:
+        logger.warning("method=%s quem=%s permitido=%s negado", method, quem, allowed)
+    else:
+        sufixo = f" latencia={latency_s:.3f}s" if latency_s is not None else ""
+        logger.info("method=%s quem=%s permitido=%s%s", method, quem, allowed, sufixo)
+
+
 class AllowlistMiddleware(Middleware):
     """Barra qualquer identidade Google fora de ALLOWED_EMAILS.
 
@@ -118,18 +148,31 @@ class AllowlistMiddleware(Middleware):
         self._log = logger
 
     async def on_request(self, context: MiddlewareContext, call_next):
+        method = getattr(context, "method", "?") or "?"
         email, verificado = _identidade_atual()
         permitido = bool(
             verificado and email and email.strip().lower() in _allowed_emails())
+
         if not permitido:
-            self._log.warning("acesso negado email=%s", email or "desconhecido")
+            _log_access(self._log, method=method, email=email, allowed=False)
             raise PermissionError("Identidade nao autorizada para este gateway")
-        return await call_next(context)
+
+        inicio = time.monotonic()
+        try:
+            resultado = await call_next(context)
+        except Exception as e:
+            _log_access(self._log, method=method, email=email, allowed=True,
+                        error=f"{type(e).__name__}: {e}")
+            raise
+        _log_access(self._log, method=method, email=email, allowed=True,
+                    latency_s=time.monotonic() - inicio)
+        return resultado
 
 
 def _build_audit_logger(log_dir: str) -> logging.Logger:
     """Logger de acesso com rotacao por tamanho -- mesmo padrao de
-    mcp-oauth-gateway/src/audit.py. So e-mail e veredito, nunca segredo."""
+    mcp-oauth-gateway/src/audit.py. So e-mail, method e veredito, nunca
+    segredo (nenhum argumento de tool, nenhum token, nenhum handle)."""
     os.makedirs(log_dir, exist_ok=True)
     logger = logging.getLogger("gateway.allowlist")
     logger.setLevel(logging.INFO)
@@ -141,6 +184,43 @@ def _build_audit_logger(log_dir: str) -> logging.Logger:
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         logger.addHandler(handler)
     return logger
+
+
+async def _buscar_instructions_do_backend(transport: ClientTransport) -> str | None:
+    """Pergunta ao backend suas proprias `instructions` (campo nativo do MCP).
+
+    `create_proxy` NAO propaga isso sozinho -- confirmado empiricamente: um
+    proxy criado sem `instructions=` explicito reporta `instructions: None`
+    mesmo quando o upstream declara instructions reais. Perder este canal
+    importa aqui de um jeito que nao importaria num proxy generico: o
+    modelo de seguranca inteiro depende de instruir o agente a NUNCA
+    coletar credencial no chat (ver src/stepup/tools.py), e essa instrucao
+    tipicamente mora exatamente neste campo. Mesmo padrao de
+    mcp-oauth-gateway/src/backend.py::fetch_backend_instructions.
+
+    Retorna None em qualquer falha (backend fora do ar no boot, timeout) --
+    espiar as instructions do backend e um extra, nunca deve impedir o
+    gateway de subir.
+    """
+    try:
+        async with Client(transport) as c:
+            return c.initialize_result.instructions
+    except Exception:
+        return None
+
+
+def _combinar_instructions(gateway_texto: str | None,
+                           backend_texto: str | None) -> str | None:
+    """Junta as instructions do gateway com as do backend, sem perder nenhuma.
+
+    Gateway primeiro: tipicamente trata de QUEM pode usar o servidor e como
+    se comportar com credenciais, uma preocupacao anterior a COMO usar as
+    tools (do backend). Mesmo padrao de mcp-oauth-gateway/src/backend.py::combine_instructions.
+    """
+    partes = [t for t in (gateway_texto, backend_texto) if t]
+    if not partes:
+        return None
+    return "\n\n---\n\n".join(partes)
 
 
 def contexto() -> dict:
@@ -199,9 +279,17 @@ def build():
     policy = carregar(os.environ["POLICY_PATH"])
     cliente = AuthClient(os.environ["AUTH_SERVICE_URL"], os.environ["GATEWAY_KEY"])
 
+    # Busca as instructions REAIS do backend antes de montar o proxy -- ver
+    # docstring de `_buscar_instructions_do_backend` sobre por que perder
+    # este campo e um problema funcional, nao so cosmetico, neste projeto.
+    backend_instructions = asyncio.run(_buscar_instructions_do_backend(backend))
+    instructions = _combinar_instructions(
+        os.environ.get("GATEWAY_INSTRUCTIONS") or None, backend_instructions)
+
     mcp = create_proxy(
         backend,
         name=os.environ.get("GATEWAY_NAME", "Vault Step-Up Gateway"),
+        instructions=instructions,
         auth=auth,
         middleware=[
             AllowlistMiddleware(audit_logger),
@@ -220,9 +308,22 @@ if __name__ == "__main__":
     gateway = build()
     host = os.environ.get("GATEWAY_HOST", "127.0.0.1")
     port = int(os.environ.get("GATEWAY_PORT", "8000"))
-    # stateless_http=False, DE PROPOSITO -- ao contrario do mcp-oauth-gateway
-    # (que usa stateless_http=True): o StepUpMiddleware quer o Mcp-Session-Id
-    # atribuido no handshake como binding de transporte best-effort (ver
-    # docstring de `contexto()` acima e scripts/probe_gateway.py, que
-    # confirmou que so o modo stateful preserva esse header entre chamadas).
-    gateway.run(transport="http", host=host, port=port, stateless_http=False)
+    # Default e stateless_http=True -- o MESMO valor comprovado pelo
+    # mcp-oauth-gateway, cujo README documenta um incidente real de clientes
+    # reais disputando a negociacao de `Mcp-Session-Id` com o proxy em modo
+    # stateful (loop 400 -> 200 sem completar o handshake).
+    #
+    # StepUpMiddleware PREFERIRIA `Mcp-Session-Id` estavel como binding de
+    # transporte best-effort (ver docstring de `contexto()`), e
+    # scripts/probe_gateway.py mostrou que so o modo stateful preserva esse
+    # header entre chamadas -- mas isso so foi verificado LOCALMENTE, sem
+    # cliente real. docs/superpowers/notes/2026-08-16-sondagem-cliente-mcp.md
+    # registra essa decisao como "provisoria" e explicitamente NAO EXECUTADA
+    # contra um cliente de verdade (Steps 2-4 da sondagem, deferidos ao
+    # roteiro manual da Task 20). Inverter o default sem essa verificacao
+    # trocaria um valor comprovado por um nao testado -- por isso o default
+    # aqui e o modo seguro, e o modo stateful (o que o StepUpMiddleware
+    # prefere) fica opt-in via GATEWAY_STATEFUL_HTTP=true, para ligar depois
+    # que a Task 20 confirmar que sobrevive a um handshake real.
+    stateful = os.environ.get("GATEWAY_STATEFUL_HTTP", "false").strip().lower() == "true"
+    gateway.run(transport="http", host=host, port=port, stateless_http=not stateful)

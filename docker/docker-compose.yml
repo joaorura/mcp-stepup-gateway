@@ -18,8 +18,9 @@
 # `OBSIDIAN_VAULT_PATH` cair no fallback `./vault` SEM NENHUM ERRO -- o
 # backend sobe normalmente, so que apontando para um diretorio vazio
 # auto-criado em `docker/vault`, nao para o vault real. Achado de review da
-# Task 17; ver `tests/integration/test_compose_config.py::test_env_file_da_raiz_resolve_backend_de_verdade`
-# para o teste que prova as duas formas do erro (bearer vazio, vault errado).
+# Task 17; ver `tests/integration/test_compose_config.py::test_env_file_resolve_backend_de_verdade`
+# e `::test_sem_env_file_flag_backend_NAO_resolve_valores_reais` para os
+# testes que provam as duas formas do erro (bearer vazio, vault errado).
 
 services:
   gateway:
@@ -98,27 +99,49 @@ services:
     # teste que prova essa resolucao especificamente.
     image: node:22-slim
     restart: unless-stopped
-    # required: false pelo mesmo motivo do gateway/auth-service acima.
-    # BACKEND_BEARER_TOKEN chega ao container SOMENTE por aqui (env_file),
-    # de proposito -- NAO redeclarado em `environment:` via `${VAR}`, que
-    # exigiria a MESMA armadilha de interpolacao do `docker/.env` (Finding
-    # C1) so para este valor. env_file resolve `../.env` relativo ao PROPRIO
-    # arquivo compose, entao funciona independente de cwd ou de
-    # `--env-file` -- ao contrario da interpolacao usada em `volumes:`
-    # abaixo, que nao tem como evitar (bind mount source nao pode vir de
-    # env_file, so de interpolacao de compose).
-    env_file:
-      - path: ../.env
-        required: false
+    # DE PROPOSITO sem `env_file: ../.env` aqui, ao contrario de gateway e
+    # auth-service -- este container roda um pacote npm de terceiro
+    # (`npx -y @oomkapwn/enquire-mcp`, baixado de novo a cada start) com
+    # `--enable-write` sobre o vault real. Ele E o recurso protegido, nao
+    # um componente confiavel deste sistema. `env_file: ../.env` vazaria o
+    # `.env` INTEIRO para dentro dele -- inclusive GATEWAY_KEY (a chave que
+    # destrava as rotas /internal do auth-service) e DIGEST_KEY (o HMAC das
+    # confirmacoes de nivel 2). Um pacote comprometido com essas duas
+    # chaves poderia chamar o auth-service diretamente e forjar sessoes,
+    # contornando o motivo inteiro deste projeto existir (achado do review
+    # da Task 17). So BACKEND_BEARER_TOKEN chega aqui, explicitamente.
+    #
+    # `${BACKEND_BEARER_TOKEN}` (sem fallback `:-`) resolve por interpolacao
+    # de compose -- exige `--env-file .env` (ver `Uso:` no topo deste
+    # arquivo), que ja e obrigatorio por causa de OBSIDIAN_VAULT_PATH.
+    environment:
+      BACKEND_BEARER_TOKEN: ${BACKEND_BEARER_TOKEN}
     # Sem `ports:` -- so o gateway precisa alcancar o backend, e ambos estao
     # na mesma rede interna do compose.
     expose: ["3000"]
     volumes:
       - "${OBSIDIAN_VAULT_PATH:-./vault}:/vault"
-    command: >
-      sh -c 'exec npx -y @oomkapwn/enquire-mcp serve-http --vault /vault
-        --host 0.0.0.0 --port 3000 --bearer-token-env BACKEND_BEARER_TOKEN
-        --enable-write --persistent-index --watch'
+    # Forma de lista + bloco literal `|` com continuacao `\` explicita --
+    # NAO um escalar dobrado (`>`) com `sh -c '...'` de uma linha so. Um
+    # `>` cujas linhas de continuacao ficam MAIS indentadas que a primeira
+    # preserva as quebras de linha ao pe da letra (regra do YAML), entao o
+    # container so executava a primeira linha (`serve-http --vault /vault`)
+    # e o `exec` substituia o processo antes de qualquer flag depois disso
+    # rodar -- --host/--port/--bearer-token-env/--enable-write/
+    # --persistent-index/--watch eram todos descartados, e o container
+    # ficava em crash-loop pedindo `--bearer-token`. Achado do review da
+    # Task 17 (o stack nunca tinha rodado de verdade ate esta correcao).
+    # Este padrao (lista + `|` + `\`) e o mesmo que ja funciona em
+    # enquire-mcp-gateway/docker-compose.override.yml.
+    command:
+      - sh
+      - -c
+      - |
+        exec npx -y @oomkapwn/enquire-mcp serve-http \
+          --vault /vault \
+          --host 0.0.0.0 --port 3000 \
+          --bearer-token-env BACKEND_BEARER_TOKEN \
+          --enable-write --persistent-index --watch
 
 volumes:
   authdata:

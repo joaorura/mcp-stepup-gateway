@@ -1,0 +1,147 @@
+# Tres servicos. O tunel roda no HOST, apontando para 127.0.0.1 -- mesmo
+# padrao do mcp-oauth-gateway/enquire-mcp-gateway, para nao mudar a URL
+# publica nem exigir reconfigurar o OAuth do Google.
+#
+# ATENCAO: WEBAUTHN_RP_ID e permanente. Mudar depois invalida TODAS as
+# passkeys registradas e exige novo bootstrap.
+#
+# Uso (SEMPRE com --env-file .env, e SEMPRE a partir da raiz do repo):
+#   cp .env.example .env    # preencha antes de subir
+#   docker compose --env-file .env -f docker/docker-compose.yml up -d --build
+#   docker compose --env-file .env -f docker/docker-compose.yml logs -f gateway
+#
+# ATENCAO -- `--env-file .env` NAO E OPCIONAL. O Docker Compose resolve
+# `${VAR}` deste arquivo (ex.: OBSIDIAN_VAULT_PATH abaixo) relativo ao
+# diretorio do PROPRIO arquivo compose (`docker/`), nao da raiz do repo onde
+# `.env.example` manda voce criar o `.env`. Rodar sem `--env-file .env`
+# (esquecendo, ou copiando so o `up -d --build` de um README antigo) faz
+# `OBSIDIAN_VAULT_PATH` cair no fallback `./vault` SEM NENHUM ERRO -- o
+# backend sobe normalmente, so que apontando para um diretorio vazio
+# auto-criado em `docker/vault`, nao para o vault real. Achado de review da
+# Task 17; ver `tests/integration/test_compose_config.py::test_env_file_resolve_backend_de_verdade`
+# e `::test_sem_env_file_flag_backend_NAO_resolve_valores_reais` para os
+# testes que provam as duas formas do erro (bearer vazio, vault errado).
+
+services:
+  gateway:
+    build: { context: .., dockerfile: docker/Dockerfile.gateway }
+    image: mcp-stepup-gateway:latest
+    restart: unless-stopped
+    # required: false -- so `docker compose config` valida sem exigir um
+    # `.env` presente (ex.: checkout limpo, CI). Em `up` de verdade, sem o
+    # `.env` as variaveis obrigatorias ficam vazias e gateway_main.py falha
+    # alto no proprio boot (ver `_checar_ambiente()`), que e onde a falta
+    # de configuracao precisa aparecer -- nao aqui.
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      # GATEWAY_HOST=0.0.0.0 DENTRO do container: 127.0.0.1 (default correto
+      # para rodar direto no host) so aceitaria conexoes de dentro do proprio
+      # container, e o mapeamento de porta do Docker nunca alcancaria o
+      # processo -- o isolamento real continua vindo do bind 127.0.0.1 do
+      # `ports:` abaixo, nao daqui.
+      GATEWAY_HOST: 0.0.0.0
+      GATEWAY_PORT: 8000
+      AUTH_SERVICE_URL: http://auth-service:9000
+      POLICY_PATH: /app/policies/policy.yaml
+      LOG_DIR: /app/logs
+    ports:
+      # Publicado SO em 127.0.0.1 do host -- quem alcanca o gateway de fora
+      # e o tunel (rodando no host), nunca a rede local inteira.
+      - "127.0.0.1:${GATEWAY_PORT:-8000}:8000"
+    volumes:
+      - ../logs:/app/logs
+      - ../policies:/app/policies:ro
+    depends_on: [auth-service, backend]
+
+  auth-service:
+    build: { context: .., dockerfile: docker/Dockerfile.authsvc }
+    image: mcp-stepup-authsvc:latest
+    restart: unless-stopped
+    # Mesmo motivo do `required: false` do gateway acima -- AppConfig.do_ambiente()
+    # e quem falha alto de verdade se o .env estiver ausente/incompleto.
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      AUTH_DB: /data/auth.db
+      AUTH_HOST: 0.0.0.0
+      AUTH_PORT: 9000
+    ports:
+      # So localhost -- as rotas /internal exigem X-Gateway-Key, mas nao
+      # publicar em 0.0.0.0 tira de jogo qualquer tentativa de forca bruta
+      # vinda da rede local.
+      - "127.0.0.1:${AUTH_PORT:-9000}:9000"
+    volumes:
+      # SQLite fora do container -- senao credenciais/sessoes/audit somem a
+      # cada `docker compose down`.
+      - authdata:/data
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:9000/healthz')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  backend:
+    # O MCP protegido (enquire-mcp, servindo o vault Obsidian). Trocar este
+    # servico inteiro e o unico jeito de apontar o gateway para outro MCP --
+    # o contrato com o gateway e so "fala Streamable HTTP em BACKEND_URL".
+    #
+    # OBSIDIAN_VAULT_PATH usa fallback (`:-./vault`), nao `:?` -- mesmo
+    # padrao do mcp-oauth-gateway/enquire-mcp-gateway. Um `:?` aqui faria
+    # `docker compose config` falhar em qualquer checkout sem `.env`
+    # (inclusive este teste). O preco desse fallback e exatamente o Finding
+    # C1 do review da Task 17: sem `--env-file .env` (ver `Uso:` acima), o
+    # caminho resolve silenciosamente para um `docker/vault` vazio em vez de
+    # falhar -- por isso a invocacao documentada e obrigatoria, e ha um
+    # teste que prova essa resolucao especificamente.
+    image: node:22-slim
+    restart: unless-stopped
+    # DE PROPOSITO sem `env_file: ../.env` aqui, ao contrario de gateway e
+    # auth-service -- este container roda um pacote npm de terceiro
+    # (`npx -y @oomkapwn/enquire-mcp`, baixado de novo a cada start) com
+    # `--enable-write` sobre o vault real. Ele E o recurso protegido, nao
+    # um componente confiavel deste sistema. `env_file: ../.env` vazaria o
+    # `.env` INTEIRO para dentro dele -- inclusive GATEWAY_KEY (a chave que
+    # destrava as rotas /internal do auth-service) e DIGEST_KEY (o HMAC das
+    # confirmacoes de nivel 2). Um pacote comprometido com essas duas
+    # chaves poderia chamar o auth-service diretamente e forjar sessoes,
+    # contornando o motivo inteiro deste projeto existir (achado do review
+    # da Task 17). So BACKEND_BEARER_TOKEN chega aqui, explicitamente.
+    #
+    # `${BACKEND_BEARER_TOKEN}` (sem fallback `:-`) resolve por interpolacao
+    # de compose -- exige `--env-file .env` (ver `Uso:` no topo deste
+    # arquivo), que ja e obrigatorio por causa de OBSIDIAN_VAULT_PATH.
+    environment:
+      BACKEND_BEARER_TOKEN: ${BACKEND_BEARER_TOKEN}
+    # Sem `ports:` -- so o gateway precisa alcancar o backend, e ambos estao
+    # na mesma rede interna do compose.
+    expose: ["3000"]
+    volumes:
+      - "${OBSIDIAN_VAULT_PATH:-./vault}:/vault"
+    # Forma de lista + bloco literal `|` com continuacao `\` explicita --
+    # NAO um escalar dobrado (`>`) com `sh -c '...'` de uma linha so. Um
+    # `>` cujas linhas de continuacao ficam MAIS indentadas que a primeira
+    # preserva as quebras de linha ao pe da letra (regra do YAML), entao o
+    # container so executava a primeira linha (`serve-http --vault /vault`)
+    # e o `exec` substituia o processo antes de qualquer flag depois disso
+    # rodar -- --host/--port/--bearer-token-env/--enable-write/
+    # --persistent-index/--watch eram todos descartados, e o container
+    # ficava em crash-loop pedindo `--bearer-token`. Achado do review da
+    # Task 17 (o stack nunca tinha rodado de verdade ate esta correcao).
+    # Este padrao (lista + `|` + `\`) e o mesmo que ja funciona em
+    # enquire-mcp-gateway/docker-compose.override.yml.
+    command:
+      - sh
+      - -c
+      - |
+        exec npx -y @oomkapwn/enquire-mcp serve-http \
+          --vault /vault \
+          --host 0.0.0.0 --port 3000 \
+          --bearer-token-env BACKEND_BEARER_TOKEN \
+          --enable-write --persistent-index --watch
+
+volumes:
+  authdata:

@@ -1,0 +1,51 @@
+# Imagem do gateway MCP: proxy FastMCP (OAuth Google + allowlist +
+# StepUpMiddleware) na frente do backend enquire-mcp. Contem SOMENTE o
+# Python e o codigo deste projeto -- o auth-service (SQLite, WebAuthn) e o
+# backend (Node) rodam em containers proprios, ver docker-compose.yml.
+
+FROM python:3.12-slim
+
+# PYTHONUNBUFFERED: sem isso o stdout fica em buffer e `docker compose logs`
+# so mostra blocos atrasados (ou nada, se o container morrer antes de
+# flushar) -- justo quando mais se precisa do log em tempo real.
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    UV_LINK_MODE=copy
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir uv
+
+# Copia so os metadados de dependencia primeiro: enquanto pyproject.toml e
+# uv.lock nao mudarem, o Docker reaproveita a camada de instalacao em cada
+# rebuild, mesmo que o codigo do gateway tenha mudado.
+COPY pyproject.toml uv.lock ./
+# --frozen: falha se uv.lock estiver desatualizado em vez de regravar
+# silenciosamente. --no-install-project: so as dependencias agora; o codigo
+# (que muda a cada commit) entra na camada seguinte.
+RUN uv sync --frozen --no-dev --no-install-project
+
+COPY src/ ./src/
+COPY policies/ ./policies/
+
+ENV PATH="/app/.venv/bin:${PATH}"
+
+# Usuario nao-root: se o processo do gateway for comprometido (ele fala com
+# a internet publica via OAuth), o atacante cai num usuario sem privilegio
+# dentro do container, nao em root.
+RUN useradd --create-home --uid 10001 gateway \
+    && mkdir -p /app/logs \
+    && chown -R gateway:gateway /app
+USER gateway
+
+EXPOSE 8000
+
+# GATEWAY_HOST precisa ser 0.0.0.0 DENTRO do container -- ver comentario no
+# docker-compose.yml sobre por que 127.0.0.1 (o default correto no host)
+# quebraria o mapeamento de porta do Docker.
+ENV GATEWAY_HOST=0.0.0.0 \
+    GATEWAY_PORT=8000 \
+    LOG_DIR=/app/logs \
+    POLICY_PATH=/app/policies/policy.yaml
+
+CMD ["python", "-m", "src.gateway_main"]

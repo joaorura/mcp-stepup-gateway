@@ -5,10 +5,21 @@
 # ATENCAO: WEBAUTHN_RP_ID e permanente. Mudar depois invalida TODAS as
 # passkeys registradas e exige novo bootstrap.
 #
-# Uso:
+# Uso (SEMPRE com --env-file .env, e SEMPRE a partir da raiz do repo):
 #   cp .env.example .env    # preencha antes de subir
-#   docker compose -f docker/docker-compose.yml up -d --build
-#   docker compose -f docker/docker-compose.yml logs -f gateway
+#   docker compose --env-file .env -f docker/docker-compose.yml up -d --build
+#   docker compose --env-file .env -f docker/docker-compose.yml logs -f gateway
+#
+# ATENCAO -- `--env-file .env` NAO E OPCIONAL. O Docker Compose resolve
+# `${VAR}` deste arquivo (ex.: OBSIDIAN_VAULT_PATH abaixo) relativo ao
+# diretorio do PROPRIO arquivo compose (`docker/`), nao da raiz do repo onde
+# `.env.example` manda voce criar o `.env`. Rodar sem `--env-file .env`
+# (esquecendo, ou copiando so o `up -d --build` de um README antigo) faz
+# `OBSIDIAN_VAULT_PATH` cair no fallback `./vault` SEM NENHUM ERRO -- o
+# backend sobe normalmente, so que apontando para um diretorio vazio
+# auto-criado em `docker/vault`, nao para o vault real. Achado de review da
+# Task 17; ver `tests/integration/test_compose_config.py::test_env_file_da_raiz_resolve_backend_de_verdade`
+# para o teste que prova as duas formas do erro (bearer vazio, vault errado).
 
 services:
   gateway:
@@ -77,19 +88,31 @@ services:
     # servico inteiro e o unico jeito de apontar o gateway para outro MCP --
     # o contrato com o gateway e so "fala Streamable HTTP em BACKEND_URL".
     #
-    # BACKEND_BEARER_TOKEN e OBSIDIAN_VAULT_PATH usam fallback (`:-`), nao
-    # `:?` -- mesmo padrao do mcp-oauth-gateway/enquire-mcp-gateway. Um `:?`
-    # aqui faria `docker compose config` falhar em qualquer checkout sem
-    # `.env` (inclusive este teste), quando quem de fato precisa falhar alto
-    # por falta de bearer e o PROPRIO enquire-mcp no boot -- ver
-    # `docker compose logs backend`, nao a validacao estatica do compose.
+    # OBSIDIAN_VAULT_PATH usa fallback (`:-./vault`), nao `:?` -- mesmo
+    # padrao do mcp-oauth-gateway/enquire-mcp-gateway. Um `:?` aqui faria
+    # `docker compose config` falhar em qualquer checkout sem `.env`
+    # (inclusive este teste). O preco desse fallback e exatamente o Finding
+    # C1 do review da Task 17: sem `--env-file .env` (ver `Uso:` acima), o
+    # caminho resolve silenciosamente para um `docker/vault` vazio em vez de
+    # falhar -- por isso a invocacao documentada e obrigatoria, e ha um
+    # teste que prova essa resolucao especificamente.
     image: node:22-slim
     restart: unless-stopped
+    # required: false pelo mesmo motivo do gateway/auth-service acima.
+    # BACKEND_BEARER_TOKEN chega ao container SOMENTE por aqui (env_file),
+    # de proposito -- NAO redeclarado em `environment:` via `${VAR}`, que
+    # exigiria a MESMA armadilha de interpolacao do `docker/.env` (Finding
+    # C1) so para este valor. env_file resolve `../.env` relativo ao PROPRIO
+    # arquivo compose, entao funciona independente de cwd ou de
+    # `--env-file` -- ao contrario da interpolacao usada em `volumes:`
+    # abaixo, que nao tem como evitar (bind mount source nao pode vir de
+    # env_file, so de interpolacao de compose).
+    env_file:
+      - path: ../.env
+        required: false
     # Sem `ports:` -- so o gateway precisa alcancar o backend, e ambos estao
     # na mesma rede interna do compose.
     expose: ["3000"]
-    environment:
-      BACKEND_BEARER_TOKEN: ${BACKEND_BEARER_TOKEN:-}
     volumes:
       - "${OBSIDIAN_VAULT_PATH:-./vault}:/vault"
     command: >
